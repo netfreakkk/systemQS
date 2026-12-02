@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+
+# Runtime & user local data
+error.log
+scratchpad.txt
+*.png
+*.jpg
+*.log
