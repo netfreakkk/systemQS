@@ -7,8 +7,18 @@ __pycache__/
 venv/
 
 # Runtime & user local data
+config.json
 error.log
 scratchpad.txt
 *.png
 *.jpg
 *.log
+
+*.mp4
+origin-island-repo.txt
+
+# Build / Installer outputs
+build/
+dist/
+*.spec
+!installer/OriginIsland.spec

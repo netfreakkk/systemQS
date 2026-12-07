@@ -1,12 +1,49 @@
-"""Windows system controllers and pure parsing helpers for Origin Island."""
+"""Windows system controllers, 64-bit safe Win32 wrappers, and per-app audio mixer."""
 
-import os
 import ctypes
+from ctypes import wintypes
+import os
 import subprocess
 import threading
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 WARP_CLI = r"C:\Program Files\Cloudflare\Cloudflare WARP\warp-cli.exe"
+
+# ── Explicit 64-bit ctypes Win32 Signatures ──────────────────────────
+_user32 = ctypes.windll.user32
+_gdi32 = ctypes.windll.gdi32
+_kernel32 = ctypes.windll.kernel32
+_powrprof = ctypes.windll.powrprof
+
+_user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+_user32.GetThreadDesktop.restype = wintypes.HANDLE
+_user32.GetUserObjectInformationW.argtypes = [
+    wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+]
+_user32.GetUserObjectInformationW.restype = wintypes.BOOL
+_user32.LockWorkStation.argtypes = []
+_user32.LockWorkStation.restype = wintypes.BOOL
+_user32.keybd_event.argtypes = [wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_size_t]
+_user32.keybd_event.restype = None
+
+_kernel32.GetCurrentThreadId.argtypes = []
+_kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+_kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
+_kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+
+_gdi32.CreateDCW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p]
+_gdi32.CreateDCW.restype = wintypes.HDC
+_gdi32.SetDeviceGammaRamp.argtypes = [wintypes.HDC, ctypes.c_void_p]
+_gdi32.SetDeviceGammaRamp.restype = wintypes.BOOL
+_gdi32.DeleteDC.argtypes = [wintypes.HDC]
+_gdi32.DeleteDC.restype = wintypes.BOOL
+
+_powrprof.SetSuspendState.argtypes = [wintypes.BOOLEAN, wintypes.BOOLEAN, wintypes.BOOLEAN]
+_powrprof.SetSuspendState.restype = wintypes.BOOLEAN
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+ES_DISPLAY_REQUIRED = 0x00000002
 
 try:
     import screen_brightness_control as sbc
@@ -15,7 +52,7 @@ except ImportError:
     HAS_SBC = False
 
 try:
-    from pycaw.pycaw import AudioUtilities
+    from pycaw.pycaw import AudioUtilities, ISimpleAudioVolume
     from pycaw.constants import EDataFlow, DEVICE_STATE
     HAS_PYCAW = True
 except ImportError:
@@ -25,11 +62,10 @@ except ImportError:
 def get_desktop_tag() -> str:
     """Return a sanitized name of the active Windows desktop for isolated IPC."""
     try:
-        u32 = ctypes.windll.user32
-        h_desk = u32.GetThreadDesktop(ctypes.windll.kernel32.GetCurrentThreadId())
+        h_desk = _user32.GetThreadDesktop(_kernel32.GetCurrentThreadId())
         buf = ctypes.create_unicode_buffer(256)
-        needed = ctypes.c_ulong()
-        if u32.GetUserObjectInformationW(h_desk, 2, buf, 512, ctypes.byref(needed)) and buf.value:
+        needed = wintypes.DWORD()
+        if _user32.GetUserObjectInformationW(h_desk, 2, buf, 512, ctypes.byref(needed)) and buf.value:
             return "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in buf.value)
     except Exception:
         pass
@@ -119,35 +155,42 @@ def parse_netsh_networks(output: str) -> list[dict]:
 
 
 class AudioController:
-    """Cached pycaw audio controller for speakers, output switching, and microphone mute."""
+    """Thread-local COM pycaw controller for master volume, output switching, mic, and per-app sessions."""
 
     def __init__(self):
         self._spk_vol = None
+        self._spk_id = None
         self._spk_name = "Default Speakers"
-        self._mic_vol = None
 
-    def refresh_speaker(self):
+    def _ensure_current_speaker(self):
         if not HAS_PYCAW:
             return None
         try:
             dev = AudioUtilities.GetSpeakers()
-            self._spk_vol = dev.EndpointVolume
-            self._spk_name = dev.FriendlyName
+            if not dev:
+                self._spk_vol = None
+                self._spk_id = None
+                return None
+            if dev.id != self._spk_id or self._spk_vol is None:
+                self._spk_id = dev.id
+                self._spk_vol = dev.EndpointVolume
+                self._spk_name = dev.FriendlyName
             return self._spk_vol
         except Exception:
             self._spk_vol = None
+            self._spk_id = None
             return None
 
     def get_speaker_state(self) -> tuple[int, bool, str]:
-        if not HAS_PYCAW:
-            return 50, False, "Unavailable"
-        vol = self._spk_vol or self.refresh_speaker()
+        """Return (volume_pct, is_muted, friendly_name), auto-detecting hot-plugged endpoints."""
+        vol = self._ensure_current_speaker()
         if not vol:
             return 50, False, "Default Speakers"
         try:
             return int(round(vol.GetMasterVolumeLevelScalar() * 100)), bool(vol.GetMute()), self._spk_name
         except Exception:
-            vol = self.refresh_speaker()
+            self._spk_vol = None
+            vol = self._ensure_current_speaker()
             if vol:
                 try:
                     return int(round(vol.GetMasterVolumeLevelScalar() * 100)), bool(vol.GetMute()), self._spk_name
@@ -156,28 +199,18 @@ class AudioController:
             return 50, False, self._spk_name
 
     def set_volume(self, pct: int) -> bool:
-        if not HAS_PYCAW:
-            return False
-        vol = self._spk_vol or self.refresh_speaker()
+        vol = self._ensure_current_speaker()
         if not vol:
             return False
         try:
             vol.SetMasterVolumeLevelScalar(max(0.0, min(1.0, pct / 100.0)), None)
             return bool(vol.GetMute())
         except Exception:
-            vol = self.refresh_speaker()
-            if vol:
-                try:
-                    vol.SetMasterVolumeLevelScalar(max(0.0, min(1.0, pct / 100.0)), None)
-                    return bool(vol.GetMute())
-                except Exception:
-                    pass
+            self._spk_vol = None
             return False
 
     def toggle_mute(self) -> bool | None:
-        if not HAS_PYCAW:
-            return None
-        vol = self._spk_vol or self.refresh_speaker()
+        vol = self._ensure_current_speaker()
         if not vol:
             return None
         try:
@@ -185,10 +218,11 @@ class AudioController:
             vol.SetMute(new_mute, None)
             return new_mute
         except Exception:
+            self._spk_vol = None
             return None
 
     def list_output_devices(self) -> tuple[list[tuple[str, str]], str | None]:
-        """Return ([(id, friendly_name), ...], active_default_id) for render devices only."""
+        """Return ([(id, friendly_name), ...], active_default_id) for render endpoints only."""
         if not HAS_PYCAW:
             return [], None
         current_id = None
@@ -213,7 +247,8 @@ class AudioController:
         try:
             AudioUtilities.SetDefaultDevice(dev_id)
             self._spk_vol = None
-            self.refresh_speaker()
+            self._spk_id = None
+            self._ensure_current_speaker()
             return True
         except Exception:
             return False
@@ -227,8 +262,7 @@ class AudioController:
             if not raw:
                 return False, False, "No Mic"
             dev = AudioUtilities.CreateDevice(raw)
-            self._mic_vol = dev.EndpointVolume
-            return True, bool(self._mic_vol.GetMute()), dev.FriendlyName
+            return True, bool(dev.EndpointVolume.GetMute()), dev.FriendlyName
         except Exception:
             return False, False, "No Mic"
 
@@ -248,6 +282,80 @@ class AudioController:
         except Exception:
             return False, False
 
+    def list_app_sessions(self) -> list[dict]:
+        """Return active audio sessions [{pid, name, volume_pct, muted}]."""
+        if not HAS_PYCAW:
+            return []
+        sessions_by_pid: dict[int, dict] = {}
+        own_pid = os.getpid()
+        try:
+            for sess in AudioUtilities.GetAllSessions():
+                proc = getattr(sess, "Process", None)
+                if not proc:
+                    continue
+                pid = proc.pid
+                if pid == own_pid:
+                    continue
+                try:
+                    raw_name = proc.name()
+                except Exception:
+                    continue
+                vol_iface = sess._ctl.QueryInterface(ISimpleAudioVolume)
+                vol_pct = int(round(vol_iface.GetMasterVolume() * 100))
+                muted = bool(vol_iface.GetMute())
+                clean = raw_name.removesuffix(".exe")
+                if pid not in sessions_by_pid:
+                    sessions_by_pid[pid] = {
+                        "pid": pid,
+                        "name": clean[:16],
+                        "volume_pct": vol_pct,
+                        "muted": muted,
+                    }
+        except Exception:
+            pass
+        return list(sessions_by_pid.values())
+
+    def set_app_volume(self, pid: int, pct: int) -> bool:
+        if not HAS_PYCAW:
+            return False
+        changed = False
+        try:
+            scalar = max(0.0, min(1.0, pct / 100.0))
+            for sess in AudioUtilities.GetAllSessions():
+                proc = getattr(sess, "Process", None)
+                if proc and proc.pid == pid:
+                    vol_iface = sess._ctl.QueryInterface(ISimpleAudioVolume)
+                    vol_iface.SetMasterVolume(scalar, None)
+                    changed = True
+        except Exception:
+            pass
+        return changed
+
+    def toggle_app_mute(self, pid: int) -> bool | None:
+        if not HAS_PYCAW:
+            return None
+        new_mute = None
+        try:
+            for sess in AudioUtilities.GetAllSessions():
+                proc = getattr(sess, "Process", None)
+                if proc and proc.pid == pid:
+                    vol_iface = sess._ctl.QueryInterface(ISimpleAudioVolume)
+                    if new_mute is None:
+                        new_mute = not bool(vol_iface.GetMute())
+                    vol_iface.SetMute(new_mute, None)
+        except Exception:
+            pass
+        return new_mute
+
+
+def set_coffee_awake(enabled: bool) -> bool:
+    """Keep display and system awake via SetThreadExecutionState."""
+    try:
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED) if enabled else ES_CONTINUOUS
+        return bool(_kernel32.SetThreadExecutionState(flags))
+    except Exception:
+        return False
+
 
 def apply_gamma_all_displays(mode: int):
     """Apply hardware gamma warmth LUT across all active display device contexts."""
@@ -261,7 +369,6 @@ def apply_gamma_all_displays(mode: int):
 
     def _run():
         try:
-            gdi32 = ctypes.windll.gdi32
             ramp = (ctypes.c_ushort * 256 * 3)()
             for i in range(256):
                 base = i * 257
@@ -271,16 +378,16 @@ def apply_gamma_all_displays(mode: int):
 
             applied = False
             for dname in (r"\\.\DISPLAY1", r"\\.\DISPLAY2", r"\\.\DISPLAY3", r"\\.\DISPLAY4"):
-                hdc = gdi32.CreateDCW(None, dname, None, None)
+                hdc = _gdi32.CreateDCW(None, dname, None, None)
                 if hdc:
-                    gdi32.SetDeviceGammaRamp(hdc, ctypes.byref(ramp))
-                    gdi32.DeleteDC(hdc)
+                    _gdi32.SetDeviceGammaRamp(hdc, ctypes.byref(ramp))
+                    _gdi32.DeleteDC(hdc)
                     applied = True
             if not applied:
-                hdc = gdi32.CreateDCW(None, "DISPLAY", None, None)
+                hdc = _gdi32.CreateDCW(None, "DISPLAY", None, None)
                 if hdc:
-                    gdi32.SetDeviceGammaRamp(hdc, ctypes.byref(ramp))
-                    gdi32.DeleteDC(hdc)
+                    _gdi32.SetDeviceGammaRamp(hdc, ctypes.byref(ramp))
+                    _gdi32.DeleteDC(hdc)
         except Exception:
             pass
 
@@ -288,9 +395,10 @@ def apply_gamma_all_displays(mode: int):
 
 
 def get_initial_brightness() -> int:
+    """Read built-in laptop panel brightness via WMI only (never DDC/CI VCP on external monitors)."""
     if HAS_SBC:
         try:
-            vals = sbc.get_brightness()
+            vals = sbc.get_brightness(method="wmi")
             if isinstance(vals, list) and vals:
                 return int(vals[0])
             if isinstance(vals, (int, float)):
@@ -301,11 +409,32 @@ def get_initial_brightness() -> int:
 
 
 def set_brightness_value(val: int):
+    """Set built-in laptop panel brightness via WMI only so external monitors never flicker."""
     if HAS_SBC:
         try:
-            sbc.set_brightness(val)
+            sbc.set_brightness(max(0, min(100, int(val))), method="wmi")
         except Exception:
             pass
+
+
+def lock_workstation():
+    _user32.LockWorkStation()
+
+
+def sleep_workstation():
+    """Put PC to sleep (Suspend, not Hibernate) via powrprof.SetSuspendState."""
+    try:
+        _powrprof.SetSuspendState(False, False, False)
+    except Exception:
+        pass
+
+
+def restart_workstation():
+    subprocess.Popen(["shutdown", "/r", "/t", "0"], creationflags=NO_WINDOW)
+
+
+def shutdown_workstation():
+    subprocess.Popen(["shutdown", "/s", "/t", "0"], creationflags=NO_WINDOW)
 
 
 def trigger_snip():
@@ -317,11 +446,10 @@ def trigger_snip():
 
 def trigger_clipboard_history():
     try:
-        user32 = ctypes.windll.user32
         VK_LWIN, VK_V = 0x5B, 0x56
-        user32.keybd_event(VK_LWIN, 0, 0, 0)
-        user32.keybd_event(VK_V, 0, 0, 0)
-        user32.keybd_event(VK_V, 0, 2, 0)
-        user32.keybd_event(VK_LWIN, 0, 2, 0)
+        _user32.keybd_event(VK_LWIN, 0, 0, 0)
+        _user32.keybd_event(VK_V, 0, 0, 0)
+        _user32.keybd_event(VK_V, 0, 2, 0)
+        _user32.keybd_event(VK_LWIN, 0, 2, 0)
     except Exception:
         pass

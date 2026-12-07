@@ -1,113 +1,173 @@
-"""Main Origin Island window, layout, physics animation, IPC, hotkey, and tray lifecycle."""
+"""Origin Island v3 — Liquid Glass Notch & Desktop Ecosystem (NotchPixel-style)."""
 
-import os
-import sys
-import time
 import ctypes
 from ctypes import wintypes
-import threading
-import subprocess
 from datetime import datetime
-import psutil
+import os
+import subprocess
+import sys
+import threading
+import time
+import traceback
 
-from PyQt6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
-    QLabel, QPushButton, QFrame, QTextEdit, QMenu, QStackedWidget,
-    QSystemTrayIcon
-)
-from PyQt6.QtNetwork import QLocalServer, QLocalSocket
 from PyQt6.QtCore import (
-    Qt, QRect, QPoint, QTimer, QPropertyAnimation, QEasingCurve, QRectF,
-    QAbstractNativeEventFilter
+    QAbstractNativeEventFilter, QEasingCurve, QPoint, QPropertyAnimation,
+    QRect, QRectF, QSize, Qt, QTimer, pyqtSignal
 )
 from PyQt6.QtGui import (
-    QPainter, QColor, QLinearGradient, QRadialGradient, QPen, QBrush,
-    QFont, QPixmap, QPainterPath, QCursor, QAction, QIcon, QKeyEvent, QFontMetrics
+    QAction, QColor, QCursor, QFont, QFontMetrics, QIcon, QKeyEvent,
+    QPainter, QPainterPath, QPixmap
+)
+from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+from PyQt6.QtWidgets import (
+    QApplication, QFileDialog, QFrame, QGridLayout,
+    QHBoxLayout, QLabel, QMenu, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy, QStackedWidget, QSystemTrayIcon, QTextEdit, QVBoxLayout, QWidget
 )
 
-from .theme import BASE_STYLESHEET, GLASS_BG
 from .backend import (
-    NO_WINDOW, WARP_CLI, HAS_SBC, AudioController, apply_gamma_all_displays,
-    format_duration, get_desktop_tag, get_initial_brightness, set_brightness_value,
-    trigger_clipboard_history, trigger_snip,
+    HAS_SBC, NO_WINDOW, AudioController, apply_gamma_all_displays,
+    format_duration, get_desktop_tag, get_initial_brightness, lock_workstation,
+    restart_workstation, set_brightness_value, set_coffee_awake,
+    shutdown_workstation, sleep_workstation, trigger_clipboard_history, trigger_snip,
 )
-from .widgets import ActionTile, ThickLiquidSlider, VitalGauge, WaveformVisualizer
+from .config import DATA_DIR, ensure_appdata_dirs, load_config, save_config
+from .display import AppBarManager, DisplayManager, WindowAwarenessMonitor, set_click_through
+from .glass import apply_glass_backdrop, bring_window_to_front, trim_process_working_set
+from .icons import svg_icon, svg_pixmap
+from .theme import BASE_STYLESHEET, DEFAULT_ACCENT
+from .wallpaper import WallpaperEngine
+from .widgets import (
+    ActionTile, CalendarBentoCard, DraggableBentoCard, DropChipWidget,
+    EyedropperOverlay, FocusRingWidget, IdleEyesWidget, ThickLiquidSlider,
+    ToggleSwitch, TopNavStrip, VitalGauge, WallpaperCard, WaveformVisualizer,
+    build_notch_path, extract_accent_color, paint_notch_surface,
+)
 from .workers import (
-    HAS_WINSDK, MediaWorker, TelemetryWorker, WifiScanWorker,
-    query_bluetooth_state, toggle_bluetooth_radio,
+    BluetoothController, ClipboardMonitor, LyricsWorker, MediaWorker,
+    TelemetryWorker, VpnController, WeatherWorker, WifiScanWorker,
 )
-
-if HAS_WINSDK:
-    import asyncio
-    from winsdk.windows.media.control import GlobalSystemMediaTransportControlsSessionManager as MediaManager
-
 
 WM_HOTKEY = 0x0312
+WM_DISPLAYCHANGE = 0x007E
+WM_DPICHANGED = 0x02E0
 HOTKEY_ID = 101
+HOTKEY_ID_ALT = 102
+HOTKEY_ID_MIC = 103
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
 MOD_NOREPEAT = 0x4000
+VK_SPACE = 0x20
+
+_user32 = ctypes.windll.user32
+_user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+_user32.RegisterHotKey.restype = wintypes.BOOL
+_user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.UnregisterHotKey.restype = wintypes.BOOL
 
 
-class _HotkeyFilter(QAbstractNativeEventFilter):
-    """Handles thread-level WM_HOTKEY events without forcing premature winId allocation."""
+class _NativeEventFilter(QAbstractNativeEventFilter):
+    """Handles global hotkeys (Ctrl+Alt+Q, Alt+Space, Ctrl+Alt+M) and DPI/display changes."""
 
-    def __init__(self, on_trigger):
+    def __init__(self, on_toggle, on_mic, on_display_change):
         super().__init__()
-        self._on_trigger = on_trigger
+        self._on_toggle = on_toggle
+        self._on_mic = on_mic
+        self._on_display_change = on_display_change
 
     def nativeEventFilter(self, eventType, message):
         try:
             if eventType == b"windows_generic_MSG" and message is not None:
                 msg = wintypes.MSG.from_address(int(message))
-                if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_ID:
-                    self._on_trigger()
-                    return True, 0
+                if msg.message == WM_HOTKEY:
+                    if msg.wParam in (HOTKEY_ID, HOTKEY_ID_ALT):
+                        self._on_toggle()
+                        return True, 0
+                    if msg.wParam == HOTKEY_ID_MIC:
+                        self._on_mic()
+                        return True, 0
+                if msg.message in (WM_DISPLAYCHANGE, WM_DPICHANGED):
+                    self._on_display_change()
         except Exception:
             pass
         return False, 0
 
 
 class OriginIslandWindow(QWidget):
-    """Floating smoked-glass Dynamic/Origin Island cockpit for Windows."""
+    """Liquid Glass Dynamic Notch / Floating Island & Desktop Ecosystem for Windows 10 & 11."""
 
-    def __init__(self):
+    def __init__(self, app: QApplication):
         super().__init__()
+        self._app = app
+        self.cfg = load_config()
+        self.audio = AudioController()
+        self.display_mgr = DisplayManager(app, self)
+        self.appbar_mgr = AppBarManager(self.display_mgr)
+        self.awareness = WindowAwarenessMonitor(self.display_mgr, self)
+
+        # Runtime state
         self.is_expanded = False
+        self.is_stealth = False
         self.is_pinned = False
+        self.is_hud = False
+        self.coffee_enabled = False
         self.pomodoro_running = False
+        self.pomodoro_mins = 25
+        self.pomodoro_total_secs = 25 * 60
         self.pomodoro_secs = 25 * 60
         self.gamma_mode = 0
         self.active_media_session = False
         self.media_is_playing = False
+        self._media_pos = 0.0
         self._media_duration = 0.0
-        self._vpn_checking = False
+        self._seek_guard_until = 0.0
+        self._current_track_key = ""
+        self._synced_lyrics: list[tuple[float, str]] = []
+        self._plain_lyrics: list[str] = []
+        self._active_lyric_idx = -1
         self._menu_open = False
-        self._bt_available = False
-        self._bt_on = False
+        self._dialog_open = False
+        self._pending_bri: int | None = None
         self._bri_lock = threading.Lock()
-        self._pending_bri = None
         self._hotkey_registered = False
+        self._alt_hotkey_registered = False
+        self._mic_hotkey_registered = False
+        self.wifi_worker: WifiScanWorker | None = None
+        self._drive_gauges: list[VitalGauge] = []
+        self._accent_color = QColor(DEFAULT_ACCENT)
+        self._backdrop_pix: QPixmap | None = None
+        self._weather_data: dict = {}
+        self._weather_temp_str = ""
+        self._shelf_files: list[str] = []
+        self._eyedropper: EyedropperOverlay | None = None
+        self._last_spk_pct: int | None = None
+        self._last_spk_muted: bool | None = None
+        self._last_mic_muted: bool | None = None
+        self._settings_win = None
+        self._tab_built: set[int] = set()
+        self._last_media_data: dict | None = None
+        self._last_telemetry_data: dict | None = None
+        self._last_audio_state: tuple | None = None
+        self._last_mic_state: tuple | None = None
+        self._last_vpn_state: tuple | None = None
+        self._last_bt_state: tuple | None = None
+        self._last_clip_items: list = []
+        self._last_wp_state: dict | None = None
+        self._last_bri_pct: int = 50
+        self._last_wifi_state: tuple | None = None
+        self._last_drives: list[dict] = []
+        self._last_art_pix: QPixmap | None = None
+        self._last_trim_ts: float = 0.0
 
-        self.audio = AudioController()
-
-        screen = QApplication.primaryScreen()
-        s_geo = screen.geometry()
-        self.screen_x = s_geo.x()
-        self.screen_y = s_geo.y()
-        self.screen_w = s_geo.width()
-        self.center_x = self.screen_x + self.screen_w // 2
-
-        # Floating notch geometry (centered on primary monitor, 8px from top bezel)
-        self.compact_w = 400
-        self.compact_h = 38
-        self.compact_x = self.center_x - self.compact_w // 2
-        self.compact_y = self.screen_y + 8
-
-        self.expanded_w = 960
-        self.expanded_h = 406
-        self.expanded_x = self.center_x - self.expanded_w // 2
-        self.expanded_y = self.screen_y + 8
+        # Geometry targets (NotchPixel sleek capsule proportions)
+        self.compact_idle_w = 196
+        self.compact_media_w = 320
+        self.compact_hud_w = 264
+        self.compact_h = 28
+        self.stealth_w = 132
+        self.stealth_h = 5
+        self.expanded_w = 564
+        self.expanded_h = 258
 
         self.setWindowFlags(
             Qt.WindowType.FramelessWindowHint
@@ -115,8 +175,9 @@ class OriginIslandWindow(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setMinimumSize(0, 0)
+        self.setAcceptDrops(True)
         self.setStyleSheet(BASE_STYLESHEET)
-        self.setGeometry(self.compact_x, self.compact_y, self.compact_w, self.compact_h)
 
         # Timers
         self.collapse_timer = QTimer(self)
@@ -128,13 +189,22 @@ class OriginIslandWindow(QWidget):
         self._bri_timer.setInterval(55)
         self._bri_timer.timeout.connect(self._flush_brightness)
 
+        self._scratch_timer = QTimer(self)
+        self._scratch_timer.setSingleShot(True)
+        self._scratch_timer.setInterval(500)
+        self._scratch_timer.timeout.connect(self._save_scratchpad)
+
         self._reveal_timer = QTimer(self)
         self._reveal_timer.setSingleShot(True)
         self._reveal_timer.timeout.connect(self._reveal_expanded_panel)
 
+        self._hud_timer = QTimer(self)
+        self._hud_timer.setSingleShot(True)
+        self._hud_timer.timeout.connect(self._clear_mini_hud)
+
         self._toast_timer = QTimer(self)
         self._toast_timer.setSingleShot(True)
-        self._toast_timer.timeout.connect(lambda: self.hdr_toast.setVisible(False))
+        self._toast_timer.timeout.connect(lambda: self.top_nav.status_badge.setText("●"))
 
         self.sec_timer = QTimer(self)
         self.sec_timer.timeout.connect(self._second_tick)
@@ -143,10 +213,87 @@ class OriginIslandWindow(QWidget):
         self.anim = QPropertyAnimation(self, b"geometry")
         self.anim.finished.connect(self._on_anim_finished)
 
+        # Controllers & Companions
+        self.vpn = VpnController(self)
+        self.bluetooth = BluetoothController(self)
+        self.lyrics = LyricsWorker(self)
+        self.clipboard = ClipboardMonitor(self)
+        self.weather = WeatherWorker(self.cfg, self)
+        self.wallpaper = WallpaperEngine(self.display_mgr, self.cfg, self)
+        self.phone_bridge = None
+
+        # Lazy Desktop Companions (constructed only when enabled)
+        self.floating_taskbar = None
+        self.day_clock = None
+        self.detached_weather = None
+        self.detached_stats = None
+        self.game_bar = None
+
         self._build_ui()
+        self._wire_signals()
+        self._apply_primary_geometry(self.display_mgr.primary_geometry(), animate=False)
         self._init_controllers()
         self._start_workers()
-        self._register_global_hotkey()
+        self._register_global_hotkeys()
+        self.awareness.start()
+        self.wallpaper.start_if_enabled()
+        self._sync_companions()
+        QTimer.singleShot(2600, self._trim_memory)
+
+    # ── Geometry & Liquid Glass Backdrop ─────────────────────────────
+    def _target_rect_for_state(self, geo: QRect | None = None) -> QRect:
+        if geo is None:
+            geo = self.display_mgr.primary_geometry()
+        app_cfg = self.cfg.get("appearance", {})
+        is_island = app_cfg.get("shape", "notch") == "island"
+        top_off = int(app_cfg.get("distance_from_top", 6)) if is_island else 0
+
+        cx = geo.x() + geo.width() // 2
+        y = geo.y() + top_off
+        if self.is_expanded:
+            return QRect(cx - self.expanded_w // 2, y, self.expanded_w, self.expanded_h)
+        if self.is_stealth:
+            return QRect(cx - self.stealth_w // 2, geo.y(), self.stealth_w, self.stealth_h)
+        if self.is_hud:
+            return QRect(cx - self.compact_hud_w // 2, y, self.compact_hud_w, self.compact_h)
+        w = self.compact_media_w if self.active_media_session else self.compact_idle_w
+        return QRect(cx - w // 2, y, w, self.compact_h)
+
+    def _apply_primary_geometry(self, geo: QRect, animate: bool = False):
+        target = self._target_rect_for_state(geo)
+        if animate:
+            self._animate_to(target, 200, QEasingCurve.Type.OutCubic)
+        else:
+            self.anim.stop()
+            self.setGeometry(target)
+        self._refresh_glass_backdrop()
+        if self.cfg.get("appbar_reserve", False) and self.isVisible():
+            self.appbar_mgr.register(self.compact_h)
+        if self.game_bar is not None:
+            self.game_bar._reposition()
+
+    def _refresh_glass_backdrop(self):
+        if not self.isVisible() or self.is_stealth:
+            return
+        app_cfg = self.cfg.get("appearance", {})
+        dpr = self.display_mgr.primary_dpr()
+        r = int(app_cfg.get("corner_radius", 24) if self.is_expanded else 14)
+        apply_glass_backdrop(
+            int(self.winId()),
+            app_cfg.get("surface", "glass"),
+            int(self.width() * dpr),
+            int(self.height() * dpr),
+            radius_px=r,
+            blur_strength=int(app_cfg.get("blur_strength", 88)),
+        )
+
+    def _animate_to(self, target: QRect, duration_ms: int, curve: QEasingCurve | QEasingCurve.Type):
+        self.anim.stop()
+        self.anim.setDuration(duration_ms)
+        self.anim.setEasingCurve(curve)
+        self.anim.setStartValue(self.geometry())
+        self.anim.setEndValue(target)
+        self.anim.start()
 
     # ── UI Construction ──────────────────────────────────────────────
     def _build_ui(self):
@@ -160,564 +307,1303 @@ class OriginIslandWindow(QWidget):
         self.main_layout.addWidget(self.compact_bar)
         self.main_layout.addWidget(self.expanded_panel)
         self.expanded_panel.setVisible(False)
+        self._sync_idle_style_ui()
 
     def _build_compact_bar(self):
         self.compact_bar = QWidget(self)
+        self.compact_bar.setMinimumSize(0, 0)
         self.compact_bar.setFixedHeight(self.compact_h)
-        self.compact_bar.setCursor(Qt.CursorShape.PointingHandCursor)
+        lay = QHBoxLayout(self.compact_bar)
+        lay.setContentsMargins(20, 0, 20, 0)
+        lay.setSpacing(6)
 
-        c_layout = QHBoxLayout(self.compact_bar)
-        c_layout.setContentsMargins(14, 0, 14, 0)
-        c_layout.setSpacing(8)
+        self.compact_stack = QStackedWidget()
+        self.compact_stack.setMinimumSize(0, 0)
 
-        self.compact_thumb = QLabel(self.compact_bar)
-        self.compact_thumb.setFixedSize(22, 22)
+        # Page 0: Normal resting / media pill
+        idle_w = QWidget()
+        il = QHBoxLayout(idle_w)
+        il.setContentsMargins(0, 0, 0, 0)
+        il.setSpacing(6)
+
+        self.compact_thumb = QLabel()
+        self.compact_thumb.setFixedSize(18, 18)
         self.compact_thumb.setVisible(False)
-        c_layout.addWidget(self.compact_thumb)
+        il.addWidget(self.compact_thumb)
 
-        self.compact_wave = WaveformVisualizer(self.compact_bar)
-        c_layout.addWidget(self.compact_wave)
+        self.compact_eyes = IdleEyesWidget()
+        self.compact_eyes.setVisible(False)
+        il.addWidget(self.compact_eyes)
 
-        self.compact_title = QLabel("✦ ORIGIN ISLAND", self.compact_bar)
-        self.compact_title.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-        self.compact_title.setStyleSheet("color: #f1f5f9;")
-        c_layout.addWidget(self.compact_title, 1)
+        self.compact_title = QLabel(datetime.now().strftime("%I:%M %p"))
+        self.compact_title.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        self.compact_title.setStyleSheet("color: #F8FAFC;")
+        self.compact_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        il.addWidget(self.compact_title, 1)
 
-        self.compact_vpn = QLabel("🛡️", self.compact_bar)
-        self.compact_vpn.setFont(QFont("Segoe UI Emoji", 8))
-        self.compact_vpn.setVisible(False)
-        c_layout.addWidget(self.compact_vpn)
-
-        self.compact_focus = QLabel("", self.compact_bar)
-        self.compact_focus.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        self.compact_focus.setStyleSheet("color: #f472b6;")
+        self.compact_focus = QLabel("")
+        self.compact_focus.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self.compact_focus.setStyleSheet("color: #F472B6; background: rgba(244,114,182,0.18); border-radius: 6px; padding: 1px 5px;")
         self.compact_focus.setVisible(False)
-        c_layout.addWidget(self.compact_focus)
+        il.addWidget(self.compact_focus)
 
-        self.compact_net = QLabel("↓ 0 KB/s", self.compact_bar)
-        self.compact_net.setFont(QFont("Segoe UI", 8))
-        self.compact_net.setStyleSheet("color: #38bdf8;")
-        c_layout.addWidget(self.compact_net)
+        self.compact_wave = WaveformVisualizer()
+        il.addWidget(self.compact_wave)
+        self.compact_stack.addWidget(idle_w)
 
-        self.compact_clock = QLabel(datetime.now().strftime("%I:%M %p"), self.compact_bar)
-        self.compact_clock.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
-        self.compact_clock.setStyleSheet("color: #94a3b8;")
-        c_layout.addWidget(self.compact_clock)
+        # Page 1: Transient Mini HUD (Volume / Brightness / Mic Mute — 00:33 / 00:38)
+        hud_w = QWidget()
+        hl = QHBoxLayout(hud_w)
+        hl.setContentsMargins(0, 0, 0, 0)
+        hl.setSpacing(8)
+        self.hud_icon = QLabel()
+        self.hud_icon.setFixedSize(14, 14)
+        hl.addWidget(self.hud_icon)
+
+        self.hud_bar = QProgressBar()
+        self.hud_bar.setFixedHeight(5)
+        self.hud_bar.setRange(0, 100)
+        self.hud_bar.setTextVisible(False)
+        self.hud_bar.setStyleSheet(
+            "QProgressBar { background: rgba(255,255,255,0.16); border: none; border-radius: 2px; }"
+            "QProgressBar::chunk { background: #F8FAFC; border-radius: 2px; }"
+        )
+        hl.addWidget(self.hud_bar, 1)
+
+        self.hud_lbl = QLabel("")
+        self.hud_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        self.hud_lbl.setStyleSheet("color: #F8FAFC;")
+        hl.addWidget(self.hud_lbl)
+        self.compact_stack.addWidget(hud_w)
+
+        lay.addWidget(self.compact_stack)
 
     def _build_expanded_panel(self):
         self.expanded_panel = QWidget(self)
-        exp_layout = QVBoxLayout(self.expanded_panel)
-        exp_layout.setContentsMargins(18, 12, 18, 16)
-        exp_layout.setSpacing(10)
+        self.expanded_panel.setMinimumSize(0, 0)
 
-        # Header Bar
+        lay = QVBoxLayout(self.expanded_panel)
+        lay.setContentsMargins(18, 6, 18, 10)
+        lay.setSpacing(6)
+
+        # Slim Single Top Icon Strip (NotchPixel 01:02 / 01:24)
+        self.top_nav = TopNavStrip([
+            ("grid", "Bento Widgets"),
+            ("music", "Media Studio"),
+            ("sliders", "Controls & App Mixer"),
+            ("inbox", "Drop Shelf & Phone QR"),
+            ("clipboard", "Clips, Eyedropper & Notes"),
+            ("image", "Live Video Wallpaper"),
+            ("activity", "System & Power"),
+        ])
+        self.top_nav.tab_selected.connect(self._on_tab_selected)
+        self.top_nav.settings_clicked.connect(self._open_settings_window)
+        self.top_nav.pin_clicked.connect(self._toggle_pin)
+        lay.addWidget(self.top_nav)
+
+        # Build Bento tab now; Tabs 1..6 stay lightweight placeholders until first opened
+        self.pages = QStackedWidget()
+        self.pages.setMinimumSize(0, 0)
+        self.pages.addWidget(self._build_tab_bento())
+        self._tab_built = {0}
+        for _ in range(6):
+            self.pages.addWidget(QWidget())
+        lay.addWidget(self.pages, 1)
+
+    def _ensure_tab_built(self, index: int):
+        if index in self._tab_built:
+            return
+        builders = {
+            1: self._build_tab_media,
+            2: self._build_tab_controls,
+            3: self._build_tab_shelf,
+            4: self._build_tab_clips,
+            5: self._build_tab_wallpaper,
+            6: self._build_tab_system,
+        }
+        builder = builders.get(index)
+        if builder is None:
+            return
+        widget = builder()
+        old = self.pages.widget(index)
+        self.pages.removeWidget(old)
+        if old is not None:
+            old.setParent(None)
+            old.deleteLater()
+        self.pages.insertWidget(index, widget)
+        self._tab_built.add(index)
+
+        # Hydrate newly constructed tab with cached state
+        if index == 1:
+            if self._last_media_data is not None:
+                cached = dict(self._last_media_data)
+                cached["track_changed"] = False
+                self._on_media_updated(cached)
+            if self._last_art_pix is not None:
+                self.media_art.setPixmap(self._round_pixmap(self._last_art_pix, 56, 12))
+            if self._synced_lyrics or self._plain_lyrics:
+                self._on_lyrics_ready(self._current_track_key, self._synced_lyrics, self._plain_lyrics)
+            if self._last_audio_state is not None:
+                self._apply_audio_ui(*self._last_audio_state)
+        elif index == 2:
+            self.slider_bri.setValue(self._last_bri_pct)
+            self._sync_mode_buttons()
+            if self._last_audio_state is not None:
+                self._apply_audio_ui(*self._last_audio_state)
+            if self._last_mic_state is not None:
+                self._apply_mic_ui(*self._last_mic_state)
+            if self._last_vpn_state is not None:
+                self._on_vpn_status(*self._last_vpn_state)
+            if self._last_bt_state is not None:
+                self._on_bt_state(*self._last_bt_state)
+            if self._last_wifi_state is not None:
+                self.tile_wifi.set_state(self._last_wifi_state[0], active=self._last_wifi_state[1])
+            self._apply_night_light_ui(apply_gamma=False)
+            self.btn_coffee_mini.setProperty("active", "true" if self.coffee_enabled else "false")
+            self.btn_coffee_mini.style().unpolish(self.btn_coffee_mini)
+            self.btn_coffee_mini.style().polish(self.btn_coffee_mini)
+        elif index == 4 and self._last_clip_items:
+            self._render_clipboard_items(self._last_clip_items)
+        elif index == 5 and self._last_wp_state is not None:
+            self._sync_wallpaper_ui(self._last_wp_state)
+        elif index == 6 and self._last_telemetry_data is not None:
+            self._on_telemetry_updated(self._last_telemetry_data)
+            if self._last_drives:
+                self._update_drive_gauges(self._last_drives)
+
+    # ── Tab 0: Bento Dashboard (Calendar + Weather + Focus + Stats) ──
+    def _build_tab_bento(self) -> QWidget:
+        page = QWidget()
+        root = QHBoxLayout(page)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        # Left Col: Month Calendar + Draggable Weather Tile
+        left = QVBoxLayout()
+        left.setSpacing(8)
+
+        self.bento_calendar = CalendarBentoCard()
+        left.addWidget(self.bento_calendar, 3)
+
+        self.bento_weather = DraggableBentoCard()
+        self.bento_weather.setToolTip("Click to refresh • Drag out onto desktop to pin widget")
+        self.bento_weather.clicked.connect(self.weather.refresh)
+        self.bento_weather.detach_requested.connect(self._detach_weather_at)
+        wl = QHBoxLayout(self.bento_weather)
+        wl.setContentsMargins(10, 6, 10, 6)
+        wl.setSpacing(8)
+        wcol = QVBoxLayout()
+        wcol.setSpacing(0)
+        self.bento_temp = QLabel("--°")
+        self.bento_temp.setFont(QFont("Segoe UI", 16, QFont.Weight.Bold))
+        self.bento_temp.setStyleSheet("color: #F8FAFC;")
+        wcol.addWidget(self.bento_temp)
+        self.bento_cond = QLabel("Locating...")
+        self.bento_cond.setFont(QFont("Segoe UI", 8))
+        self.bento_cond.setStyleSheet("color: #CBD5E1;")
+        wcol.addWidget(self.bento_cond)
+        wl.addLayout(wcol, 1)
+
+        wr = QVBoxLayout()
+        wr.setSpacing(2)
+        wr.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.bento_w_icon = QLabel()
+        self.bento_w_icon.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.bento_w_icon.setPixmap(svg_pixmap("cloud", "#38BDF8", 16))
+        wr.addWidget(self.bento_w_icon)
+        self.bento_hl = QLabel("H --° L --°")
+        self.bento_hl.setFont(QFont("Segoe UI", 7))
+        self.bento_hl.setStyleSheet("color: #94A3B8;")
+        wr.addWidget(self.bento_hl)
+        wl.addLayout(wr)
+        left.addWidget(self.bento_weather, 2)
+
+        root.addLayout(left, 10)
+
+        # Right Col: Focus Timer + Media Quick Strip + Draggable System Monitor Tile
+        right = QVBoxLayout()
+        right.setSpacing(8)
+
+        focus_card = QFrame()
+        focus_card.setObjectName("BentoTile")
+        fl = QHBoxLayout(focus_card)
+        fl.setContentsMargins(10, 7, 10, 7)
+        fl.setSpacing(8)
+
+        self.focus_ring = FocusRingWidget()
+        self.focus_ring.setFixedSize(56, 56)
+        self.focus_ring.clicked.connect(self._toggle_pomodoro)
+        fl.addWidget(self.focus_ring)
+
+        fcol = QVBoxLayout()
+        fcol.setSpacing(3)
+        ft = QLabel("Focus timer")
+        ft.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        ft.setStyleSheet("color: #F8FAFC;")
+        fcol.addWidget(ft)
+
+        frow = QHBoxLayout()
+        frow.setSpacing(4)
+        self.btn_f_minus = QPushButton("-")
+        self.btn_f_minus.setObjectName("ToolBtn")
+        self.btn_f_minus.setFixedSize(22, 20)
+        self.btn_f_minus.clicked.connect(lambda: self._adjust_pomodoro(-5))
+        frow.addWidget(self.btn_f_minus)
+
+        self.lbl_f_mins = QLabel("25m")
+        self.lbl_f_mins.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        self.lbl_f_mins.setStyleSheet("color: #F472B6;")
+        frow.addWidget(self.lbl_f_mins)
+
+        self.btn_f_plus = QPushButton("+")
+        self.btn_f_plus.setObjectName("ToolBtn")
+        self.btn_f_plus.setFixedSize(22, 20)
+        self.btn_f_plus.clicked.connect(lambda: self._adjust_pomodoro(5))
+        frow.addWidget(self.btn_f_plus)
+
+        self.btn_focus_start = self._make_circle_btn("play", 22, self._toggle_pomodoro, primary=True)
+        frow.addWidget(self.btn_focus_start)
+        btn_f_rst = self._make_circle_btn("refresh", 22, self._reset_pomodoro)
+        frow.addWidget(btn_f_rst)
+        fcol.addLayout(frow)
+        fl.addLayout(fcol, 1)
+        right.addWidget(focus_card)
+
+        # Quick Media Mini Row inside Bento
+        mini_m = QFrame()
+        mini_m.setObjectName("BentoTile")
+        ml = QHBoxLayout(mini_m)
+        ml.setContentsMargins(10, 5, 10, 5)
+        ml.setSpacing(8)
+        self.home_art = QLabel()
+        self.home_art.setFixedSize(30, 30)
+        self.home_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.home_art.setStyleSheet("background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #6366F1, stop:1 #EC4899); border-radius: 7px;")
+        self.home_art.setPixmap(svg_pixmap("music", "#FFFFFF", 14))
+        ml.addWidget(self.home_art)
+
+        mi = QVBoxLayout()
+        mi.setSpacing(0)
+        self.home_title = QLabel("No Media Active")
+        self.home_title.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        self.home_title.setStyleSheet("color: #F8FAFC;")
+        mi.addWidget(self.home_title)
+        self.home_artist = QLabel("Play audio in any app")
+        self.home_artist.setFont(QFont("Segoe UI", 7))
+        self.home_artist.setStyleSheet("color: #94A3B8;")
+        mi.addWidget(self.home_artist)
+        ml.addLayout(mi, 1)
+
+        self.home_btn_play = self._make_circle_btn("play", 26, lambda: self.media_worker.enqueue_command("play_pause"), primary=True)
+        ml.addWidget(self.home_btn_play)
+        ml.addWidget(self._make_circle_btn("next", 24, lambda: self.media_worker.enqueue_command("next")))
+        right.addWidget(mini_m)
+
+        # Draggable System Telemetry Tile (CPU / GPU °C / RAM / Net)
+        self.bento_stats = DraggableBentoCard()
+        self.bento_stats.setToolTip("Drag out onto desktop to pin live telemetry widget")
+        self.bento_stats.detach_requested.connect(self._detach_stats_at)
+        sl = QVBoxLayout(self.bento_stats)
+        sl.setContentsMargins(10, 6, 10, 6)
+        sl.setSpacing(2)
+
+        self._bento_bars: dict[str, tuple[QProgressBar, QLabel]] = {}
+        for key, col in (("CPU", "#38BDF8"), ("GPU", "#F97316"), ("RAM", "#A78BFA")):
+            br = QHBoxLayout()
+            br.setSpacing(6)
+            kl = QLabel(key)
+            kl.setFixedWidth(24)
+            kl.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+            kl.setStyleSheet("color: #94A3B8;")
+            br.addWidget(kl)
+
+            pb = QProgressBar()
+            pb.setFixedHeight(4)
+            pb.setRange(0, 100)
+            pb.setTextVisible(False)
+            pb.setStyleSheet(
+                f"QProgressBar {{ background: rgba(255,255,255,0.12); border: none; border-radius: 2px; }}"
+                f"QProgressBar::chunk {{ background: {col}; border-radius: 2px; }}"
+            )
+            br.addWidget(pb, 1)
+
+            vl = QLabel("0%")
+            vl.setFixedWidth(48)
+            vl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            vl.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
+            vl.setStyleSheet("color: #E2E8F0;")
+            br.addWidget(vl)
+            sl.addLayout(br)
+            self._bento_bars[key] = (pb, vl)
+
+        self.bento_net_lbl = QLabel("↓ 0 KB/s   ↑ 0 KB/s")
+        self.bento_net_lbl.setFont(QFont("Segoe UI", 7, QFont.Weight.DemiBold))
+        self.bento_net_lbl.setStyleSheet("color: #94A3B8;")
+        self.bento_net_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        sl.addWidget(self.bento_net_lbl)
+        right.addWidget(self.bento_stats, 1)
+
+        root.addLayout(right, 11)
+        return page
+
+    # ── Tab 1: Media Studio (Wavy Seekbar + Blurred Art + Lyrics) ────
+    def _build_tab_media(self) -> QWidget:
+        page = QFrame()
+        page.setObjectName("NotchCard")
+        root = QHBoxLayout(page)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(12)
+
+        left = QVBoxLayout()
+        left.setSpacing(6)
+
         hdr = QHBoxLayout()
-        hdr.setContentsMargins(2, 0, 2, 0)
-        hdr.setSpacing(8)
-
-        hdr_icon = QLabel("💎")
-        hdr_icon.setFont(QFont("Segoe UI Emoji", 12))
-        hdr.addWidget(hdr_icon)
-
-        hdr_title = QLabel("ORIGIN COCKPIT")
-        hdr_title.setFont(QFont("Segoe UI", 11, QFont.Weight.ExtraBold))
-        hdr_title.setStyleSheet("color: #ffffff; letter-spacing: 1px;")
-        hdr.addWidget(hdr_title)
-
-        self.hdr_date = QLabel(datetime.now().strftime("%A, %b %d • %I:%M %p"))
-        self.hdr_date.setFont(QFont("Segoe UI", 9))
-        self.hdr_date.setStyleSheet("color: #94a3b8;")
-        hdr.addWidget(self.hdr_date)
-
-        self.hdr_toast = QLabel("")
-        self.hdr_toast.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        self.hdr_toast.setStyleSheet("""
-            background: rgba(139, 92, 246, 0.24);
-            color: #e9d5ff;
-            border: 1px solid rgba(167, 139, 250, 0.45);
-            border-radius: 10px;
-            padding: 2px 10px;
-        """)
-        self.hdr_toast.setVisible(False)
-        hdr.addWidget(self.hdr_toast)
-
+        self.media_app_lbl = QLabel("MEDIA STUDIO")
+        self.media_app_lbl.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self.media_app_lbl.setStyleSheet("color: #A78BFA; letter-spacing: 0.7px;")
+        hdr.addWidget(self.media_app_lbl)
         hdr.addStretch(1)
-
-        self.hdr_net_pill = QLabel("↓ 0 KB/s  ↑ 0 KB/s")
-        self.hdr_net_pill.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        self.hdr_net_pill.setStyleSheet("""
-            background: rgba(14, 165, 233, 0.14);
-            color: #38bdf8;
-            border: 1px solid rgba(56, 189, 248, 0.32);
-            border-radius: 10px;
-            padding: 3px 10px;
-        """)
-        hdr.addWidget(self.hdr_net_pill)
-
-        self.pin_btn = QPushButton("📌")
-        self.pin_btn.setObjectName("HeaderBtn")
-        self.pin_btn.setProperty("pinned", "false")
-        self.pin_btn.setFixedSize(28, 28)
-        self.pin_btn.setToolTip("Pin / Unpin (Ctrl+Alt+Q toggles island)")
-        self.pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.pin_btn.clicked.connect(self._toggle_pin)
-        hdr.addWidget(self.pin_btn)
-
-        min_btn = QPushButton("▲")
-        min_btn.setObjectName("HeaderBtn")
-        min_btn.setFixedSize(28, 28)
-        min_btn.setToolTip("Collapse (Esc)")
-        min_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        min_btn.clicked.connect(self.collapse)
-        hdr.addWidget(min_btn)
-
-        close_btn = QPushButton("✕")
-        close_btn.setObjectName("CloseBtn")
-        close_btn.setFixedSize(28, 28)
-        close_btn.setToolTip("Exit Origin Island")
-        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        close_btn.clicked.connect(self.shutdown_app)
-        hdr.addWidget(close_btn)
-
-        exp_layout.addLayout(hdr)
-
-        # 3-Column Body
-        body_layout = QHBoxLayout()
-        body_layout.setContentsMargins(0, 2, 0, 0)
-        body_layout.setSpacing(14)
-
-        body_layout.addWidget(self._build_media_column(), 32)
-        body_layout.addWidget(self._build_controls_column(), 36)
-        body_layout.addWidget(self._build_vitals_column(), 32)
-
-        exp_layout.addLayout(body_layout)
-
-    def _build_media_column(self) -> QFrame:
-        col1 = QFrame()
-        col1.setObjectName("CardPanel")
-        layout = QVBoxLayout(col1)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(9)
-
-        c1_hdr = QHBoxLayout()
-        c1_hdr.setSpacing(6)
-        badge = QFrame()
-        badge.setObjectName("BadgePill")
-        b_lay = QHBoxLayout(badge)
-        b_lay.setContentsMargins(8, 2, 8, 2)
-        b_lay.setSpacing(5)
-        b_icon = QLabel("🎵")
-        b_icon.setFont(QFont("Segoe UI Emoji", 9))
-        self.c1_lbl = QLabel("MEDIA STUDIO")
-        self.c1_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        self.c1_lbl.setStyleSheet("color: #c4b5fd; letter-spacing: 0.6px;")
-        b_lay.addWidget(b_icon)
-        b_lay.addWidget(self.c1_lbl)
-        c1_hdr.addWidget(badge)
-        c1_hdr.addStretch(1)
-        self.col1_wave = WaveformVisualizer(col1)
-        c1_hdr.addWidget(self.col1_wave)
-        layout.addLayout(c1_hdr)
+        self.media_wave = WaveformVisualizer()
+        hdr.addWidget(self.media_wave)
+        left.addLayout(hdr)
 
         art_row = QHBoxLayout()
-        art_row.setSpacing(12)
+        art_row.setSpacing(10)
+        self.media_art = QLabel()
+        self.media_art.setFixedSize(56, 56)
+        self.media_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.media_art.setStyleSheet("background: qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #6366F1, stop:1 #EC4899); border-radius: 12px;")
+        self.media_art.setPixmap(svg_pixmap("music", "#FFFFFF", 22))
+        art_row.addWidget(self.media_art)
 
-        self.album_art = QLabel()
-        self.album_art.setFixedSize(74, 74)
-        self.album_art.setStyleSheet("""
-            background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #8b5cf6, stop:1 #ec4899);
-            border-radius: 14px;
-            border: 1px solid rgba(255, 255, 255, 0.22);
-        """)
-        self.album_art.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.album_art.setText("💿")
-        self.album_art.setFont(QFont("Segoe UI Emoji", 26))
-        art_row.addWidget(self.album_art)
+        meta = QVBoxLayout()
+        meta.setSpacing(2)
+        self.media_title = QLabel("No Media Active")
+        self.media_title.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
+        self.media_title.setStyleSheet("color: #F8FAFC;")
+        meta.addWidget(self.media_title)
 
-        info_box = QVBoxLayout()
-        info_box.setSpacing(3)
-        info_box.setAlignment(Qt.AlignmentFlag.AlignVCenter)
+        self.media_artist = QLabel("Play audio or video in any app")
+        self.media_artist.setFont(QFont("Segoe UI", 8))
+        self.media_artist.setStyleSheet("color: #94A3B8;")
+        meta.addWidget(self.media_artist)
+        art_row.addLayout(meta, 1)
+        left.addLayout(art_row)
 
-        self.track_title = QLabel("No Media Active")
-        self.track_title.setFont(QFont("Segoe UI", 10, QFont.Weight.Bold))
-        self.track_title.setStyleSheet("color: #ffffff;")
-        self.track_title.setWordWrap(True)
-        info_box.addWidget(self.track_title)
-
-        self.track_artist = QLabel("Play audio or video in any app")
-        self.track_artist.setFont(QFont("Segoe UI", 8))
-        self.track_artist.setStyleSheet("color: #94a3b8;")
-        info_box.addWidget(self.track_artist)
-
-        art_row.addLayout(info_box, 1)
-        layout.addLayout(art_row)
-
-        self.timeline_slider = ThickLiquidSlider(
-            icon="⏱", val=0, color_start="#8b5cf6", color_end="#ec4899", height=24, parent=col1
-        )
-        self.timeline_slider.setInteractive(False)
+        self.timeline_slider = ThickLiquidSlider("clock", 0, "#F97316", "#EC4899", height=20)
+        self.timeline_slider.setWavy(True)
         self.timeline_slider.setLabelOverride("--:-- / --:--")
+        self.timeline_slider.setInteractive(False)
         self.timeline_slider.valueChanged.connect(self._on_timeline_preview)
         self.timeline_slider.seekRequested.connect(self._on_media_seek)
-        layout.addWidget(self.timeline_slider)
+        left.addWidget(self.timeline_slider)
 
-        tr_row = QHBoxLayout()
-        tr_row.setSpacing(10)
-        tr_row.setAlignment(Qt.AlignmentFlag.AlignCenter)
-
-        def make_media_btn(txt, sz=34, font_sz=12, primary=False):
-            b = QPushButton(txt)
-            b.setFixedSize(sz, sz)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            bg = "qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #8b5cf6, stop:1 #6366f1)" if primary else "rgba(255,255,255,0.08)"
-            b.setStyleSheet(f"""
-                QPushButton {{
-                    background: {bg};
-                    color: #ffffff;
-                    border: 1px solid rgba(255, 255, 255, 0.14);
-                    border-radius: {sz // 2}px;
-                    font-size: {font_sz}px;
-                }}
-                QPushButton:hover {{
-                    background: rgba(139, 92, 246, 0.45);
-                    border-color: rgba(255, 255, 255, 0.34);
-                }}
-            """)
-            return b
-
-        self.btn_prev = make_media_btn("⏮")
-        self.btn_prev.clicked.connect(lambda: self._dispatch_media_action("prev"))
-        self.btn_play = make_media_btn("⏯", sz=42, font_sz=16, primary=True)
-        self.btn_play.clicked.connect(lambda: self._dispatch_media_action("play_pause"))
-        self.btn_next = make_media_btn("⏭")
-        self.btn_next.clicked.connect(lambda: self._dispatch_media_action("next"))
-        self.btn_mute = make_media_btn("🔊")
-        self.btn_mute.clicked.connect(self._toggle_mute)
-
-        for btn in (self.btn_prev, self.btn_play, self.btn_next, self.btn_mute):
-            tr_row.addWidget(btn)
-        layout.addLayout(tr_row)
-
-        layout.addStretch(1)
-
-        self.audio_dev_pill = QPushButton("🔊 Output: Default Speakers")
-        self.audio_dev_pill.setObjectName("PillBtn")
-        self.audio_dev_pill.setFixedHeight(28)
-        self.audio_dev_pill.setMinimumWidth(0)
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(7)
+        self.btn_prev = self._make_circle_btn("prev", 28, lambda: self.media_worker.enqueue_command("prev"))
+        self.btn_play = self._make_circle_btn("play", 34, lambda: self.media_worker.enqueue_command("play_pause"), primary=True)
+        self.btn_next = self._make_circle_btn("next", 28, lambda: self.media_worker.enqueue_command("next"))
+        self.btn_mute = self._make_circle_btn("volume", 28, self._toggle_mute)
+        self.audio_dev_pill = QPushButton("Output")
+        self.audio_dev_pill.setFixedHeight(26)
         self.audio_dev_pill.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.audio_dev_pill.setIcon(svg_icon("speaker", "#38BDF8", 11))
+        self.audio_dev_pill.setStyleSheet(
+            "QPushButton { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.09); "
+            "border-radius: 9px; color: #CBD5E1; font-size: 10px; padding: 0 8px; text-align: left; }"
+        )
         self.audio_dev_pill.clicked.connect(self._show_audio_devices_menu)
-        layout.addWidget(self.audio_dev_pill)
+        ctrl.addWidget(self.btn_prev)
+        ctrl.addWidget(self.btn_play)
+        ctrl.addWidget(self.btn_next)
+        ctrl.addWidget(self.btn_mute)
+        ctrl.addWidget(self.audio_dev_pill, 1)
+        left.addLayout(ctrl)
 
-        return col1
+        root.addLayout(left, 11)
 
-    def _build_controls_column(self) -> QFrame:
-        col2 = QFrame()
-        col2.setObjectName("CardPanel")
-        layout = QVBoxLayout(col2)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(10)
+        right = QFrame()
+        right.setObjectName("LyricsBox")
+        right.setStyleSheet(
+            "QFrame#LyricsBox { background: rgba(0, 0, 0, 0.25); border: 1px solid rgba(255,255,255,0.07); border-radius: 11px; }"
+            "QFrame#LyricsBox QLabel { border: none; background: transparent; }"
+        )
+        rl = QVBoxLayout(right)
+        rl.setContentsMargins(8, 6, 8, 6)
+        rl.setSpacing(3)
 
-        vol_lbl = QLabel("MASTER VOLUME")
-        vol_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        vol_lbl.setStyleSheet("color: #38bdf8; letter-spacing: 0.6px;")
-        layout.addWidget(vol_lbl)
+        lh = QLabel("LIVE LYRICS")
+        lh.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        lh.setStyleSheet("color: #F472B6; letter-spacing: 0.7px;")
+        rl.addWidget(lh)
 
-        self.slider_vol = ThickLiquidSlider(icon="🔊", val=50, color_start="#06b6d4", color_end="#3b82f6", height=34, parent=col2)
+        self.lyrics_scroll = QScrollArea()
+        self.lyrics_scroll.setWidgetResizable(True)
+        self.lyrics_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.lyrics_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.lyrics_container = QWidget()
+        self.lyrics_container.setStyleSheet("background: transparent;")
+        self.lyrics_layout = QVBoxLayout(self.lyrics_container)
+        self.lyrics_layout.setContentsMargins(2, 2, 2, 2)
+        self.lyrics_layout.setSpacing(4)
+        self.lyrics_scroll.setWidget(self.lyrics_container)
+        rl.addWidget(self.lyrics_scroll, 1)
+
+        self._lyric_labels: list[QLabel] = []
+        self._render_lyrics_empty("Play a track for synced lyrics")
+        root.addWidget(right, 9)
+        return page
+
+    # ── Tab 2: Controls, Wi-Fi Scanner & Per-App Volume Mixer ────────
+    def _build_tab_controls(self) -> QWidget:
+        page = QFrame()
+        page.setObjectName("NotchCard")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(12, 8, 12, 8)
+        lay.setSpacing(6)
+
+        sliders = QHBoxLayout()
+        sliders.setSpacing(8)
+        self.slider_vol = ThickLiquidSlider("volume", 50, "#06B6D4", "#3B82F6", height=24)
         self.slider_vol.valueChanged.connect(self._on_volume_changed)
-        layout.addWidget(self.slider_vol)
+        sliders.addWidget(self.slider_vol, 1)
 
-        bri_lbl = QLabel("SCREEN BRIGHTNESS")
-        bri_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        bri_lbl.setStyleSheet("color: #fbbf24; letter-spacing: 0.6px;")
-        layout.addWidget(bri_lbl)
-
-        self.slider_bri = ThickLiquidSlider(icon="☀️", val=50, color_start="#f59e0b", color_end="#ea580c", height=34, parent=col2)
+        self.slider_bri = ThickLiquidSlider("sun", 50, "#F59E0B", "#EA580C", height=24)
         self.slider_bri.valueChanged.connect(self._on_brightness_changed)
-        layout.addWidget(self.slider_bri)
+        sliders.addWidget(self.slider_bri, 1)
+        lay.addLayout(sliders)
 
-        self.col2_stack = QStackedWidget()
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(5)
+        self.btn_ctrl_tiles = QPushButton("Quick Tiles")
+        self.btn_ctrl_tiles.setObjectName("ToolBtn")
+        self.btn_ctrl_tiles.setFixedHeight(20)
+        self.btn_ctrl_tiles.setProperty("active", "true")
+        self.btn_ctrl_tiles.clicked.connect(lambda: self._switch_ctrl_view(0))
+        mode_row.addWidget(self.btn_ctrl_tiles)
 
-        # Page 0: 2x3 Quick Control Grid (6 live controls)
+        self.btn_ctrl_mixer = QPushButton("App Mixer")
+        self.btn_ctrl_mixer.setObjectName("ToolBtn")
+        self.btn_ctrl_mixer.setFixedHeight(20)
+        self.btn_ctrl_mixer.setProperty("active", "false")
+        self.btn_ctrl_mixer.clicked.connect(lambda: self._switch_ctrl_view(2))
+        mode_row.addWidget(self.btn_ctrl_mixer)
+
+        mode_row.addStretch(1)
+
+        self.btn_coffee_mini = QPushButton(" Coffee")
+        self.btn_coffee_mini.setObjectName("ToolBtn")
+        self.btn_coffee_mini.setIcon(svg_icon("coffee", "#FBBF24", 11))
+        self.btn_coffee_mini.setFixedHeight(20)
+        self.btn_coffee_mini.clicked.connect(self._toggle_coffee)
+        mode_row.addWidget(self.btn_coffee_mini)
+
+        self.btn_mixer_refresh = QPushButton("Refresh")
+        self.btn_mixer_refresh.setObjectName("ToolBtn")
+        self.btn_mixer_refresh.setFixedHeight(20)
+        self.btn_mixer_refresh.clicked.connect(self._refresh_app_mixer)
+        self.btn_mixer_refresh.setVisible(False)
+        mode_row.addWidget(self.btn_mixer_refresh)
+        lay.addLayout(mode_row)
+
+        self.ctrl_stack = QStackedWidget()
+
         tiles_page = QWidget()
         grid = QGridLayout(tiles_page)
-        grid.setContentsMargins(0, 2, 0, 0)
-        grid.setSpacing(8)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(6)
 
-        self.tile_vpn = ActionTile("🛡️", "VPN Shield", "Offline", active=False)
-        self.tile_vpn.clicked.connect(self._toggle_vpn)
+        self.tile_vpn = ActionTile("shield", "WARP VPN", "Offline", active=False)
+        self.tile_vpn.clicked.connect(self.vpn.toggle)
         grid.addWidget(self.tile_vpn, 0, 0)
 
-        self.tile_wifi = ActionTile("📶", "Wi-Fi", "Checking...", active=False)
+        self.tile_wifi = ActionTile("wifi", "Wi-Fi", "Checking...", active=False)
         self.tile_wifi.clicked.connect(self._open_wifi_scanner)
         grid.addWidget(self.tile_wifi, 0, 1)
 
-        self.tile_bt = ActionTile("🔵", "Bluetooth", "Checking...", active=False)
-        self.tile_bt.clicked.connect(self._toggle_bluetooth)
-        grid.addWidget(self.tile_bt, 1, 0)
+        self.tile_bt = ActionTile("bluetooth", "Bluetooth", "Checking...", active=False)
+        self.tile_bt.clicked.connect(self.bluetooth.toggle)
+        grid.addWidget(self.tile_bt, 0, 2)
 
-        self.tile_mic = ActionTile("🎙️", "Microphone", "Live", active=True)
+        self.tile_mic = ActionTile("mic", "Microphone", "Live", active=True)
         self.tile_mic.clicked.connect(self._toggle_mic_mute)
-        grid.addWidget(self.tile_mic, 1, 1)
+        grid.addWidget(self.tile_mic, 1, 0)
 
-        self.tile_night = ActionTile("🌙", "Night Light", "Off (6500K)", active=False)
+        self.tile_night = ActionTile("moon", "Night Light", "Off", active=False)
         self.tile_night.clicked.connect(self._cycle_night_light)
         self.tile_night.rightClicked.connect(self._reset_night_light)
-        grid.addWidget(self.tile_night, 2, 0)
+        grid.addWidget(self.tile_night, 1, 1)
 
-        self.tile_focus = ActionTile("⏱️", "Focus Mode", "25:00 Ready", active=False)
-        self.tile_focus.clicked.connect(self._toggle_pomodoro)
-        self.tile_focus.rightClicked.connect(self._reset_pomodoro)
-        grid.addWidget(self.tile_focus, 2, 1)
+        self.tile_stealth = ActionTile("stealth", "Stealth Mode", "Auto", active=True)
+        self.tile_stealth.clicked.connect(self._toggle_stealth_mode)
+        grid.addWidget(self.tile_stealth, 1, 2)
+        self.ctrl_stack.addWidget(tiles_page)
 
-        self.col2_stack.addWidget(tiles_page)
-
-        # Page 1: In-App Wi-Fi Scanner
-        self.wifi_drawer = QWidget()
-        wf_box = QVBoxLayout(self.wifi_drawer)
-        wf_box.setContentsMargins(2, 2, 2, 0)
-        wf_box.setSpacing(6)
-
-        wf_hdr = QHBoxLayout()
-        wf_lbl = QLabel("📶 Nearby Wi-Fi Networks")
-        wf_lbl.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-        wf_lbl.setStyleSheet("color: #38bdf8;")
-        wf_hdr.addWidget(wf_lbl)
-        wf_hdr.addStretch(1)
-
-        btn_rescan = QPushButton("↻ Scan")
-        btn_rescan.setObjectName("ToolBtn")
-        btn_rescan.setFixedHeight(22)
-        btn_rescan.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_rescan.clicked.connect(self._trigger_wifi_scan)
-        wf_hdr.addWidget(btn_rescan)
-
-        btn_back_wf = QPushButton("Back")
-        btn_back_wf.setObjectName("ToolBtn")
-        btn_back_wf.setFixedHeight(22)
-        btn_back_wf.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_back_wf.clicked.connect(lambda: self.col2_stack.setCurrentIndex(0))
-        wf_hdr.addWidget(btn_back_wf)
-        wf_box.addLayout(wf_hdr)
-
+        wf_page = QWidget()
+        wfl = QVBoxLayout(wf_page)
+        wfl.setContentsMargins(0, 0, 0, 0)
+        wfl.setSpacing(4)
+        wfh = QHBoxLayout()
+        wft = QLabel("Nearby Wi-Fi Networks")
+        wft.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
+        wft.setStyleSheet("color: #38BDF8;")
+        wfh.addWidget(wft)
+        wfh.addStretch(1)
+        bs = QPushButton("Scan")
+        bs.setObjectName("ToolBtn")
+        bs.setFixedHeight(20)
+        bs.clicked.connect(self._trigger_wifi_scan)
+        wfh.addWidget(bs)
+        bb = QPushButton("Back")
+        bb.setObjectName("ToolBtn")
+        bb.setFixedHeight(20)
+        bb.clicked.connect(lambda: self._switch_ctrl_view(0))
+        wfh.addWidget(bb)
+        wfl.addLayout(wfh)
         self.wifi_list_box = QVBoxLayout()
-        self.wifi_list_box.setSpacing(5)
-        wf_box.addLayout(self.wifi_list_box)
-        wf_box.addStretch(1)
+        self.wifi_list_box.setSpacing(3)
+        wfl.addLayout(self.wifi_list_box)
+        wfl.addStretch(1)
+        self.ctrl_stack.addWidget(wf_page)
 
-        self.col2_stack.addWidget(self.wifi_drawer)
-        layout.addWidget(self.col2_stack, 1)
+        mixer_page = QWidget()
+        mxl = QVBoxLayout(mixer_page)
+        mxl.setContentsMargins(0, 0, 0, 0)
+        self.mixer_scroll = QScrollArea()
+        self.mixer_scroll.setWidgetResizable(True)
+        self.mixer_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        mixer_host = QWidget()
+        mixer_host.setStyleSheet("background: transparent;")
+        self.mixer_layout = QVBoxLayout(mixer_host)
+        self.mixer_layout.setContentsMargins(0, 0, 2, 0)
+        self.mixer_layout.setSpacing(4)
+        self.mixer_scroll.setWidget(mixer_host)
+        mxl.addWidget(self.mixer_scroll, 1)
+        self.ctrl_stack.addWidget(mixer_page)
 
-        return col2
+        lay.addWidget(self.ctrl_stack, 1)
+        return page
 
-    def _build_vitals_column(self) -> QFrame:
-        col3 = QFrame()
-        col3.setObjectName("CardPanel")
-        layout = QVBoxLayout(col3)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(8)
+    # ── Tab 3: Drop Shelf + LAN Phone QR Bridge (00:36 / 00:46) ──────
+    def _build_tab_shelf(self) -> QWidget:
+        page = QFrame()
+        page.setObjectName("NotchCard")
+        root = QHBoxLayout(page)
+        root.setContentsMargins(12, 8, 12, 8)
+        root.setSpacing(10)
 
-        self.col3_stack = QStackedWidget()
+        left = QVBoxLayout()
+        left.setSpacing(5)
+        lh = QHBoxLayout()
+        lt = QLabel("DROP SHELF")
+        lt.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        lt.setStyleSheet("color: #A78BFA; letter-spacing: 0.7px;")
+        lh.addWidget(lt)
+        lh.addStretch(1)
+        ba = QPushButton("Add")
+        ba.setObjectName("ToolBtn")
+        ba.setFixedHeight(20)
+        ba.clicked.connect(self._pick_shelf_files)
+        lh.addWidget(ba)
+        bf = QPushButton("Recv")
+        bf.setObjectName("ToolBtn")
+        bf.setToolTip("Open folder of files sent from phone")
+        bf.setFixedHeight(20)
+        bf.clicked.connect(self._open_received_folder)
+        lh.addWidget(bf)
+        bc = QPushButton("Clear")
+        bc.setObjectName("ToolBtn")
+        bc.setFixedHeight(20)
+        bc.clicked.connect(self._clear_shelf)
+        lh.addWidget(bc)
+        left.addLayout(lh)
 
-        # Page 0: Vitals & Power Dock
-        vitals_page = QWidget()
-        v_box = QVBoxLayout(vitals_page)
-        v_box.setContentsMargins(0, 0, 0, 0)
-        v_box.setSpacing(9)
+        self.shelf_scroll = QScrollArea()
+        self.shelf_scroll.setWidgetResizable(True)
+        self.shelf_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.shelf_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.shelf_host = QWidget()
+        self.shelf_host.setStyleSheet("background: transparent;")
+        self.shelf_grid = QVBoxLayout(self.shelf_host)
+        self.shelf_grid.setContentsMargins(0, 0, 2, 0)
+        self.shelf_grid.setSpacing(5)
+        self.shelf_scroll.setWidget(self.shelf_host)
+        left.addWidget(self.shelf_scroll, 1)
+        root.addLayout(left, 12)
 
-        c3_hdr = QHBoxLayout()
-        badge = QFrame()
-        badge.setObjectName("VitalsBadge")
-        badge.setStyleSheet(
-            "QFrame#VitalsBadge { background: rgba(16, 185, 129, 0.14); "
-            "border: 1px solid rgba(52, 211, 153, 0.28); border-radius: 10px; }"
-        )
-        b_lay = QHBoxLayout(badge)
-        b_lay.setContentsMargins(8, 2, 8, 2)
-        b_lay.setSpacing(5)
-        b_icon = QLabel("⚡")
-        b_icon.setFont(QFont("Segoe UI Emoji", 9))
-        b_lbl = QLabel("VITALS & TOOLS")
-        b_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-        b_lbl.setStyleSheet("color: #34d399; letter-spacing: 0.6px;")
-        b_lay.addWidget(b_icon)
-        b_lay.addWidget(b_lbl)
-        c3_hdr.addWidget(badge)
-        c3_hdr.addStretch(1)
-        v_box.addLayout(c3_hdr)
+        # Right: Phone QR Swap & Trackpad Bridge
+        qr_box = QFrame()
+        qr_box.setObjectName("BentoTile")
+        qr_box.setFixedWidth(164)
+        ql = QVBoxLayout(qr_box)
+        ql.setContentsMargins(8, 8, 8, 8)
+        ql.setSpacing(4)
+        qt = QLabel("PHONE BRIDGE")
+        qt.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        qt.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        qt.setStyleSheet("color: #38BDF8;")
+        ql.addWidget(qt)
 
-        self.gauge_cpu = VitalGauge("CPU Load", "0%", 0, "#38bdf8", "#6366f1")
-        self.gauge_ram = VitalGauge("RAM Used", "0 / 0 GB", 0, "#818cf8", "#c084fc")
-        self.gauge_bat = VitalGauge("Battery", "100% ⚡ Plugged", 100, "#34d399", "#10b981")
-        self.gauge_disk = VitalGauge("Storage C:", "0 GB Free", 50, "#f472b6", "#fb7185")
+        self.qr_img_lbl = QLabel()
+        self.qr_img_lbl.setFixedSize(112, 112)
+        self.qr_img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_img_lbl.setStyleSheet("background: rgba(255,255,255,0.06); border-radius: 10px;")
+        self.qr_img_lbl.setPixmap(svg_pixmap("qr", "#94A3B8", 36))
+        ql.addWidget(self.qr_img_lbl, 0, Qt.AlignmentFlag.AlignHCenter)
 
-        for g in (self.gauge_cpu, self.gauge_ram, self.gauge_bat, self.gauge_disk):
-            v_box.addWidget(g)
+        self.btn_qr_start = QPushButton("Show QR Code")
+        self.btn_qr_start.setObjectName("ToolBtn")
+        self.btn_qr_start.setFixedHeight(22)
+        self.btn_qr_start.clicked.connect(self._toggle_phone_qr)
+        ql.addWidget(self.btn_qr_start)
 
-        v_box.addStretch(1)
+        self.qr_url_lbl = QLabel("Files & Trackpad")
+        self.qr_url_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_url_lbl.setFont(QFont("Segoe UI", 7))
+        self.qr_url_lbl.setStyleSheet("color: #94A3B8;")
+        ql.addWidget(self.qr_url_lbl)
+        root.addWidget(qr_box)
 
-        prod_row = QHBoxLayout()
-        prod_row.setSpacing(6)
-        for icon, txt, slot in (
-            ("✂️", "Snip", self._handle_snip),
-            ("📝", "Note", lambda: self.col3_stack.setCurrentIndex(1)),
-            ("📋", "Clip", self._handle_clip),
+        self._render_shelf_items()
+        return page
+
+    # ── Tab 4: Clipboard History, Eyedropper & Scratchpad ────────────
+    def _build_tab_clips(self) -> QWidget:
+        page = QWidget()
+        root = QHBoxLayout(page)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        left_card = QFrame()
+        left_card.setObjectName("NotchCard")
+        ll = QVBoxLayout(left_card)
+        ll.setContentsMargins(10, 8, 10, 8)
+        ll.setSpacing(5)
+
+        lhdr = QHBoxLayout()
+        lt = QLabel("CLIPBOARD")
+        lt.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        lt.setStyleSheet("color: #38BDF8;")
+        lhdr.addWidget(lt)
+        lhdr.addStretch(1)
+
+        for ico, txt, slot, col in (
+            ("pipette", "Pick", self._start_eyedropper, "#F472B6"),
+            ("scissors", "Snip", self._handle_snip, "#CBD5E1"),
+            ("clipboard", "Win+V", self._handle_clip, "#CBD5E1"),
         ):
-            b = QPushButton(f"{icon} {txt}")
+            b = QPushButton(f" {txt}")
             b.setObjectName("ToolBtn")
-            b.setFixedHeight(28)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setIcon(svg_icon(ico, col, 10))
+            b.setFixedHeight(20)
             b.clicked.connect(slot)
-            prod_row.addWidget(b)
-        v_box.addLayout(prod_row)
+            lhdr.addWidget(b)
+        ll.addLayout(lhdr)
 
-        pwr_row = QHBoxLayout()
-        pwr_row.setSpacing(6)
+        self.clip_scroll = QScrollArea()
+        self.clip_scroll.setWidgetResizable(True)
+        self.clip_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.clip_container = QWidget()
+        self.clip_container.setStyleSheet("background: transparent;")
+        self.clip_list_layout = QVBoxLayout(self.clip_container)
+        self.clip_list_layout.setContentsMargins(0, 0, 2, 0)
+        self.clip_list_layout.setSpacing(3)
+        self.clip_scroll.setWidget(self.clip_container)
+        ll.addWidget(self.clip_scroll, 1)
+        root.addWidget(left_card, 12)
 
-        def make_pwr_btn(icon, tip, bg="rgba(255, 255, 255, 0.06)", hov="rgba(255, 255, 255, 0.18)", fg="#cbd5e1"):
-            b = QPushButton(icon)
-            b.setFixedHeight(30)
-            b.setCursor(Qt.CursorShape.PointingHandCursor)
-            b.setToolTip(tip)
-            b.setStyleSheet(f"""
-                QPushButton {{
-                    background: {bg};
-                    color: {fg};
-                    border: 1px solid rgba(255, 255, 255, 0.10);
-                    border-radius: 15px;
-                    font-size: 11px;
-                }}
-                QPushButton:hover {{
-                    background: {hov};
-                    color: #ffffff;
-                    border-color: rgba(255, 255, 255, 0.30);
-                }}
-            """)
-            return b
-
-        self.btn_lock = make_pwr_btn("🔒", "Lock Screen")
-        self.btn_lock.clicked.connect(self._action_lock)
-        self.btn_sleep = make_pwr_btn("🌙", "Sleep")
-        self.btn_sleep.clicked.connect(self._action_sleep)
-        self.btn_restart = make_pwr_btn("🔄", "Restart (click twice)", "rgba(245, 158, 11, 0.15)", "rgba(245, 158, 11, 0.35)", "#fcd34d")
-        self.btn_restart.clicked.connect(self._action_restart)
-        self.btn_shutdown = make_pwr_btn("⏻", "Shut Down (click twice)", "rgba(239, 68, 68, 0.18)", "rgba(239, 68, 68, 0.42)", "#fca5a5")
-        self.btn_shutdown.clicked.connect(self._action_shutdown)
-
-        for b in (self.btn_lock, self.btn_sleep, self.btn_restart, self.btn_shutdown):
-            pwr_row.addWidget(b)
-        v_box.addLayout(pwr_row)
-
-        self.col3_stack.addWidget(vitals_page)
-
-        # Page 1: Autosaved In-App Scratchpad
-        sp_page = QWidget()
-        sp_box = QVBoxLayout(sp_page)
-        sp_box.setContentsMargins(0, 0, 0, 0)
-        sp_box.setSpacing(6)
-
-        sp_hdr = QHBoxLayout()
-        sp_lbl = QLabel("📝 Quick Scratchpad")
-        sp_lbl.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
-        sp_lbl.setStyleSheet("color: #c4b5fd;")
-        sp_hdr.addWidget(sp_lbl)
-        sp_hdr.addStretch(1)
-
-        btn_done = QPushButton("Done")
-        btn_done.setObjectName("ToolBtn")
-        btn_done.setFixedHeight(22)
-        btn_done.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_done.clicked.connect(lambda: self.col3_stack.setCurrentIndex(0))
-        sp_hdr.addWidget(btn_done)
-        sp_box.addLayout(sp_hdr)
+        right_card = QFrame()
+        right_card.setObjectName("NotchCard")
+        rl = QVBoxLayout(right_card)
+        rl.setContentsMargins(10, 8, 10, 8)
+        rl.setSpacing(4)
+        rh = QHBoxLayout()
+        rt = QLabel("SCRATCHPAD")
+        rt.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        rt.setStyleSheet("color: #A78BFA;")
+        rh.addWidget(rt)
+        rh.addStretch(1)
+        self.scratch_saved_lbl = QLabel("Saved")
+        self.scratch_saved_lbl.setFont(QFont("Segoe UI", 7))
+        self.scratch_saved_lbl.setStyleSheet("color: #64748B;")
+        rh.addWidget(self.scratch_saved_lbl)
+        rl.addLayout(rh)
 
         self.scratchpad_edit = QTextEdit()
-        self.scratchpad_edit.setPlaceholderText("Jot down quick thoughts, tasks, commands...")
-        self.scratchpad_edit.setStyleSheet("""
-            QTextEdit {
-                background: rgba(10, 14, 24, 0.88);
-                color: #e2e8f0;
-                border: 1px solid rgba(139, 92, 246, 0.35);
-                border-radius: 12px;
-                font-family: 'Segoe UI', sans-serif;
-                font-size: 9pt;
-                padding: 8px;
-            }
-        """)
-        self.scratchpad_edit.textChanged.connect(self._save_scratchpad)
-        sp_box.addWidget(self.scratchpad_edit)
-
-        self.col3_stack.addWidget(sp_page)
-        layout.addWidget(self.col3_stack)
+        self.scratchpad_edit.setPlaceholderText("Notes... auto-saved.")
+        self.scratchpad_edit.setStyleSheet(
+            "QTextEdit { background: rgba(0, 0, 0, 0.25); color: #F1F5F9; "
+            "border: 1px solid rgba(255,255,255,0.08); border-radius: 9px; padding: 6px; font-size: 11px; }"
+        )
         self._load_scratchpad()
+        self.scratchpad_edit.textChanged.connect(self._on_scratch_text_changed)
+        rl.addWidget(self.scratchpad_edit, 1)
+        root.addWidget(right_card, 11)
 
-        return col3
+        self._render_clipboard_items([])
+        return page
 
-    # ── Custom Multi-Layer Liquid Glass Paint ────────────────────────
+    # ── Tab 5: System Telemetry & Power ──────────────────────────────
+    def _build_tab_system(self) -> QWidget:
+        page = QWidget()
+        root = QHBoxLayout(page)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
+
+        left_card = QFrame()
+        left_card.setObjectName("NotchCard")
+        ll = QVBoxLayout(left_card)
+        ll.setContentsMargins(10, 8, 10, 8)
+        ll.setSpacing(4)
+
+        self.gauge_cpu = VitalGauge("CPU", "0%", 0, "#38BDF8", "#818CF8")
+        self.gauge_gpu = VitalGauge("GPU", "0%", 0, "#F97316", "#FB7185")
+        self.gauge_ram = VitalGauge("RAM", "0 / 0 GB", 0, "#A78BFA", "#EC4899")
+        self.gauge_bat = VitalGauge("Battery", "...", 0, "#34D399", "#10B981")
+        ll.addWidget(self.gauge_cpu)
+        ll.addWidget(self.gauge_gpu)
+        ll.addWidget(self.gauge_ram)
+        ll.addWidget(self.gauge_bat)
+
+        self.drives_container = QWidget()
+        self.drives_layout = QVBoxLayout(self.drives_container)
+        self.drives_layout.setContentsMargins(0, 0, 0, 0)
+        self.drives_layout.setSpacing(4)
+        ll.addWidget(self.drives_container, 1)
+        root.addWidget(left_card, 11)
+
+        right_card = QFrame()
+        right_card.setObjectName("NotchCard")
+        rl = QVBoxLayout(right_card)
+        rl.setContentsMargins(10, 8, 10, 8)
+        rl.setSpacing(4)
+
+        rh = QLabel("TOP PROCESSES")
+        rh.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        rh.setStyleSheet("color: #38BDF8;")
+        rl.addWidget(rh)
+
+        self._proc_rows: list[tuple[QLabel, QLabel]] = []
+        for _ in range(4):
+            r = QHBoxLayout()
+            nl = QLabel("—")
+            nl.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+            nl.setStyleSheet("color: #E2E8F0;")
+            vl = QLabel("")
+            vl.setFont(QFont("Segoe UI", 7))
+            vl.setStyleSheet("color: #94A3B8;")
+            r.addWidget(nl, 1)
+            r.addWidget(vl)
+            rl.addLayout(r)
+            self._proc_rows.append((nl, vl))
+
+        rl.addStretch(1)
+
+        pbar = QHBoxLayout()
+        pbar.setSpacing(4)
+        self.btn_lock = self._make_sys_btn("lock", "Lock", lock_workstation)
+        self.btn_sleep = self._make_sys_btn("sleep", "Sleep", sleep_workstation)
+        self.btn_restart = self._make_sys_btn("refresh", "Restart", self._action_restart)
+        self.btn_shutdown = self._make_sys_btn("power", "Power", self._action_shutdown, "#FDA4AF", "rgba(239,68,68,0.16)")
+        self.btn_quit = self._make_sys_btn("close", "Quit", self.shutdown_app)
+        for b in (self.btn_lock, self.btn_sleep, self.btn_restart, self.btn_shutdown, self.btn_quit):
+            pbar.addWidget(b, 1)
+        rl.addLayout(pbar)
+
+        root.addWidget(right_card, 11)
+        return page
+
+    # ── Tab 5: Live Video Wallpaper Studio ───────────────────────────
+    def _build_tab_wallpaper(self) -> QWidget:
+        page = QFrame()
+        page.setObjectName("NotchCard")
+        lay = QVBoxLayout(page)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(5)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(5)
+
+        self.wp_status_pill = QLabel("Idle")
+        self.wp_status_pill.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+        self.wp_status_pill.setStyleSheet(
+            "color: #94A3B8; background: rgba(255,255,255,0.06); "
+            "border: 1px solid rgba(255,255,255,0.09); border-radius: 7px; padding: 2px 7px;"
+        )
+        bar.addWidget(self.wp_status_pill)
+
+        btn_add = QPushButton(" Add Video")
+        btn_add.setObjectName("ToolBtn")
+        btn_add.setIcon(svg_icon("plus", "#A78BFA", 11))
+        btn_add.setFixedHeight(22)
+        btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_add.clicked.connect(self._pick_wallpaper_video)
+        bar.addWidget(btn_add)
+
+        self.btn_wp_mon = QPushButton("Primary")
+        self.btn_wp_mon.setObjectName("ToolBtn")
+        self.btn_wp_mon.setFixedHeight(22)
+        self.btn_wp_mon.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_wp_mon.clicked.connect(self._cycle_wallpaper_monitor)
+        bar.addWidget(self.btn_wp_mon)
+
+        self.btn_wp_play = QPushButton(" Pause")
+        self.btn_wp_play.setObjectName("ToolBtn")
+        self.btn_wp_play.setIcon(svg_icon("pause", "#CBD5E1", 10))
+        self.btn_wp_play.setFixedHeight(22)
+        self.btn_wp_play.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_wp_play.clicked.connect(self.wallpaper.toggle_play_pause)
+        bar.addWidget(self.btn_wp_play)
+
+        self.btn_wp_mute = self._make_circle_btn("mute", 22, self._toggle_wallpaper_mute)
+        bar.addWidget(self.btn_wp_mute)
+
+        btn_wp_off = QPushButton("Stop")
+        btn_wp_off.setObjectName("ToolBtn")
+        btn_wp_off.setFixedHeight(22)
+        btn_wp_off.clicked.connect(lambda: (self.wallpaper.restore_static(), save_config(self.cfg)))
+        bar.addWidget(btn_wp_off)
+        bar.addStretch(1)
+        lay.addLayout(bar)
+
+        rules = QHBoxLayout()
+        rules.setSpacing(10)
+        wc = self.cfg.get("wallpaper", {})
+        for key, lbl in (("pause_on_fullscreen", "Pause Fullscreen"), ("pause_on_maximized", "Pause Maximized"), ("pause_on_battery", "Pause Battery")):
+            sw = ToggleSwitch(bool(wc.get(key, False)))
+            sw.toggled.connect(lambda v, k=key: (self.wallpaper.set_rule(k, v), save_config(self.cfg)))
+            rules.addWidget(sw)
+            tl = QLabel(lbl)
+            tl.setFont(QFont("Segoe UI", 7))
+            tl.setStyleSheet("color: #CBD5E1;")
+            rules.addWidget(tl)
+        rules.addStretch(1)
+        lay.addLayout(rules)
+
+        self.wp_scroll = QScrollArea()
+        self.wp_scroll.setWidgetResizable(True)
+        self.wp_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.wp_scroll.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.wp_grid_host = QWidget()
+        self.wp_grid_host.setStyleSheet("background: transparent;")
+        self.wp_grid = QGridLayout(self.wp_grid_host)
+        self.wp_grid.setContentsMargins(0, 2, 0, 2)
+        self.wp_grid.setSpacing(6)
+        self.wp_grid.setAlignment(Qt.AlignmentFlag.AlignTop)
+        self.wp_scroll.setWidget(self.wp_grid_host)
+        lay.addWidget(self.wp_scroll, 1)
+
+        self._render_wallpaper_library()
+        return page
+
+    def _pick_wallpaper_video(self):
+        self._dialog_open = True
+        self.collapse_timer.stop()
+        try:
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Select Video Wallpaper", os.path.expanduser("~"),
+                "Video Files (*.mp4 *.webm *.mkv *.mov *.avi)"
+            )
+        finally:
+            self._dialog_open = False
+        if path and self.wallpaper.add_to_library(path):
+            save_config(self.cfg)
+            self._render_wallpaper_library()
+            self._show_toast(f"Wallpaper: {os.path.basename(path)[:16]}")
+
+    def _render_wallpaper_library(self):
+        if 5 not in getattr(self, "_tab_built", set()):
+            return
+        self._clear_layout(self.wp_grid)
+        lib = self.cfg.get("wallpaper", {}).get("library", [])
+        active_path = self.cfg.get("wallpaper", {}).get("active_path", "")
+        if not lib:
+            empty = QLabel("Click 'Add Video' to set .mp4 / .webm / .mkv behind desktop icons.")
+            empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setFont(QFont("Segoe UI", 8))
+            empty.setStyleSheet("color: #64748B; padding: 20px;")
+            self.wp_grid.addWidget(empty, 0, 0, 1, 3)
+            return
+
+        for idx, item in enumerate(lib):
+            vpath = item.get("path", "")
+            tpath = item.get("thumb", "")
+            name = item.get("name", os.path.basename(vpath))
+            is_active = bool(active_path and os.path.normcase(active_path) == os.path.normcase(vpath))
+            card = WallpaperCard(vpath, tpath, name, active=is_active)
+            card.setFixedSize(162, 84)
+            card.activated.connect(lambda p: (self.wallpaper.set_active_wallpaper(p), save_config(self.cfg), self._render_wallpaper_library()))
+            card.removed.connect(lambda p: (self.wallpaper.remove_from_library(p), save_config(self.cfg), self._render_wallpaper_library()))
+            self.wp_grid.addWidget(card, idx // 3, idx % 3)
+
+    def _cycle_wallpaper_monitor(self):
+        cur = self.cfg["wallpaper"].get("monitor", "primary")
+        order = ["primary", "secondary", "all"]
+        nxt = order[(order.index(cur) + 1) % len(order)] if cur in order else "primary"
+        self.wallpaper.set_monitor_target(nxt)
+        save_config(self.cfg)
+
+    def _toggle_wallpaper_mute(self):
+        muted = not self.cfg["wallpaper"].get("muted", True)
+        self.wallpaper.set_muted(muted)
+        save_config(self.cfg)
+
+    def _sync_wallpaper_ui(self, state: dict):
+        self._last_wp_state = dict(state)
+        if 5 not in getattr(self, "_tab_built", set()):
+            return
+        playing = state.get("playing", False)
+        enabled = state.get("enabled", False)
+        reason = state.get("pause_reason", "")
+        backend = state.get("backend", "qt").upper()
+        if not enabled:
+            pill_txt, fg = f"Off • {backend}", "#94A3B8"
+        elif playing:
+            pill_txt, fg = f"Playing • {backend}", "#34D399"
+        else:
+            pill_txt, fg = f"{reason} • {backend}", "#FBBF24"
+        self.wp_status_pill.setText(pill_txt)
+        self.wp_status_pill.setStyleSheet(
+            f"color: {fg}; background: rgba(255,255,255,0.06); "
+            "border: 1px solid rgba(255,255,255,0.09); border-radius: 7px; padding: 2px 7px;"
+        )
+        self.btn_wp_play.setText(" Pause" if playing else " Play")
+        self.btn_wp_play.setIcon(svg_icon("pause" if playing else "play", "#CBD5E1", 10))
+        mon_labels = {"primary": "Primary", "secondary": "Secondary", "all": "All"}
+        self.btn_wp_mon.setText(mon_labels.get(state.get("monitor", "primary"), "Primary"))
+        self.btn_wp_mute.setIcon(svg_icon("mute" if state.get("muted", True) else "volume", "#F8FAFC", 11))
+
+    def _make_sys_btn(self, icon_name: str, text: str, slot, fg: str = "#CBD5E1", bg: str = "rgba(255,255,255,0.06)") -> QPushButton:
+        b = QPushButton()
+        b.setFixedHeight(25)
+        b.setToolTip(text)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setIcon(svg_icon(icon_name, fg, 12))
+        b.setStyleSheet(
+            f"QPushButton {{ background: {bg}; border: 1px solid rgba(255,255,255,0.09); border-radius: 8px; }}"
+            "QPushButton:hover { background: rgba(255,255,255,0.16); }"
+        )
+        b.clicked.connect(slot)
+        return b
+
+    def _make_circle_btn(self, icon_name: str, size: int, slot, primary: bool = False) -> QPushButton:
+        b = QPushButton()
+        b.setFixedSize(size, size)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setIcon(svg_icon(icon_name, "#FFFFFF" if primary else "#CBD5E1", max(10, size // 2 - 2)))
+        bg = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #6366F1, stop:1 #EC4899)" if primary else "rgba(255,255,255,0.08)"
+        hov = "qlineargradient(x1:0,y1:0,x2:1,y2:1, stop:0 #818CF8, stop:1 #F472B6)" if primary else "rgba(255,255,255,0.17)"
+        b.setStyleSheet(
+            f"QPushButton {{ background: {bg}; border: 1px solid rgba(255,255,255,0.12); border-radius: {size // 2}px; }}"
+            f"QPushButton:hover {{ background: {hov}; }}"
+        )
+        b.clicked.connect(slot)
+        return b
+
+    # ── Signal Wiring & Painting ─────────────────────────────────────
+    def _wire_signals(self):
+        self.display_mgr.primary_geometry_changed.connect(
+            lambda geo: self._apply_primary_geometry(geo, animate=False)
+        )
+        self.awareness.state_changed.connect(self._on_foreground_state_changed)
+        self.awareness.stealth_dwell_triggered.connect(self._on_stealth_dwell)
+
+        self.vpn.status_changed.connect(self._on_vpn_status)
+        self.vpn.toast_requested.connect(self._show_toast)
+        self.bluetooth.state_changed.connect(self._on_bt_state)
+        self.bluetooth.toast_requested.connect(self._show_toast)
+        self.lyrics.lyrics_ready.connect(self._on_lyrics_ready)
+        self.clipboard.history_changed.connect(self._render_clipboard_items)
+        self.weather.weather_updated.connect(self._on_weather_updated)
+        self.weather.location_resolved.connect(self._on_weather_location_resolved)
+
+        self.wallpaper.state_changed.connect(self._sync_wallpaper_ui)
+        self.wallpaper.thumbnail_ready.connect(lambda _v, _t: self._render_wallpaper_library())
+
+    def _ensure_phone_bridge(self):
+        if self.phone_bridge is None:
+            from .phone_bridge import PhoneBridgeServer
+            self.phone_bridge = PhoneBridgeServer(lambda: self._shelf_files)
+            self.phone_bridge.clipboard_text_received.connect(
+                lambda t: (self.clipboard.copy_back(t), self._show_toast("Phone Clip Received"))
+            )
+            self.phone_bridge.media_action_requested.connect(
+                lambda act: self.media_worker.enqueue_command(act)
+            )
+            self.phone_bridge.file_received.connect(self._on_phone_file_received)
+        return self.phone_bridge
+
+    def _ensure_day_clock(self):
+        if self.day_clock is None:
+            from .desktop_widgets import DesktopDayClockWidget
+            self.day_clock = DesktopDayClockWidget(self.cfg)
+            self.day_clock.moved.connect(lambda _x, _y: save_config(self.cfg))
+            self.day_clock.closed_by_user.connect(lambda: self._set_widget_flag("day_clock_enabled", False))
+        return self.day_clock
+
+    def _ensure_detached_weather(self):
+        if self.detached_weather is None:
+            from .desktop_widgets import DetachedWeatherWidget
+            self.detached_weather = DetachedWeatherWidget(self.cfg)
+            self.detached_weather.moved.connect(lambda _x, _y: save_config(self.cfg))
+            self.detached_weather.closed_by_user.connect(lambda: self._set_widget_flag("detached_weather", False))
+        return self.detached_weather
+
+    def _ensure_detached_stats(self):
+        if self.detached_stats is None:
+            from .desktop_widgets import DetachedStatsWidget
+            self.detached_stats = DetachedStatsWidget(self.cfg)
+            self.detached_stats.moved.connect(lambda _x, _y: save_config(self.cfg))
+            self.detached_stats.closed_by_user.connect(lambda: self._set_widget_flag("detached_stats", False))
+        return self.detached_stats
+
+    def _ensure_game_bar(self):
+        if self.game_bar is None:
+            from .desktop_widgets import GameBarOverlay
+            self.game_bar = GameBarOverlay(self.display_mgr)
+        return self.game_bar
+
+    def _ensure_floating_taskbar(self):
+        if self.floating_taskbar is None:
+            from .taskbar import FloatingTaskbarWindow
+            self.floating_taskbar = FloatingTaskbarWindow(self.display_mgr, self.cfg)
+            self.floating_taskbar.open_settings_requested.connect(self._open_settings_window)
+            self.floating_taskbar.open_island_requested.connect(self.expand)
+        return self.floating_taskbar
+
+    def _trim_memory(self, force: bool = False):
+        now = time.monotonic()
+        if not force and (now - self._last_trim_ts) < 12.0:
+            return
+        self._last_trim_ts = now
+        trim_process_working_set()
+
     def paintEvent(self, event):
+        app_cfg = self.cfg.get("appearance", {})
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        paint_notch_surface(
+            p,
+            self.width(),
+            self.height(),
+            is_stealth=self.is_stealth,
+            is_expanded=self.is_expanded,
+            accent=self._accent_color,
+            surface=app_cfg.get("surface", "glass"),
+            shape=app_cfg.get("shape", "notch"),
+            corner_radius=int(app_cfg.get("corner_radius", 24)),
+            blur_strength=int(app_cfg.get("blur_strength", 88)),
+            accent_tint=bool(app_cfg.get("accent_tint", True)),
+        )
+        if self.is_expanded and self.pages.currentIndex() == 1 and self._backdrop_pix is not None:
+            shape = app_cfg.get("shape", "notch")
+            r = float(app_cfg.get("corner_radius", 24))
+            clip = build_notch_path(
+                self.width(),
+                self.height(),
+                shoulder=12.0 if shape == "notch" else 0.0,
+                bottom_r=r,
+                shape=shape,
+            )
+            p.save()
+            p.setClipPath(clip)
+            p.setOpacity(0.12)
+            scaled = self._backdrop_pix.scaled(
+                self.width(), self.height(),
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            sx = max(0, (scaled.width() - self.width()) // 2)
+            sy = max(0, (scaled.height() - self.height()) // 2)
+            p.drawPixmap(0, 0, scaled, sx, sy, self.width(), self.height())
+            p.restore()
+        p.end()
 
-        w = float(self.width())
-        h = float(self.height())
-        r = 19.0 if not self.is_expanded else 26.0
+    # ── Settings & Companions Sync ───────────────────────────────────
+    def _sync_taskbar_config(self):
+        if self.cfg.get("taskbar", {}).get("enabled", False):
+            self._ensure_floating_taskbar().sync_config()
+        elif self.floating_taskbar is not None:
+            self.floating_taskbar.sync_config()
 
-        bg_path = QPainterPath()
-        bg_path.addRoundedRect(QRectF(0.5, 0.5, w - 1.0, h - 1.0), r, r)
-
-        # Smoked Obsidian Translucent Glass
-        p.fillPath(bg_path, QColor(*GLASS_BG))
-
-        # Subtle ambient aurora refraction glow inside the glass
-        aurora = QRadialGradient(w * 0.18, 0.0, max(w * 0.65, 200.0))
-        aurora.setColorAt(0.0, QColor(139, 92, 246, 28))
-        aurora.setColorAt(0.5, QColor(56, 189, 248, 12))
-        aurora.setColorAt(1.0, QColor(0, 0, 0, 0))
-        p.fillPath(bg_path, aurora)
-
-        # Top Specular Curved Light Streak
-        top_spec = QLinearGradient(0, 0, 0, min(58.0, h))
-        top_spec.setColorAt(0.0, QColor(255, 255, 255, 42))
-        top_spec.setColorAt(0.35, QColor(255, 255, 255, 10))
-        top_spec.setColorAt(1.0, QColor(255, 255, 255, 0))
-        p.fillPath(bg_path, top_spec)
-
-        # Luminous Specular Glass Edge Rim
-        rim_grad = QLinearGradient(0, 0, w, h)
-        rim_grad.setColorAt(0.0, QColor(255, 255, 255, 80))
-        rim_grad.setColorAt(0.35, QColor(167, 139, 250, 95))
-        rim_grad.setColorAt(0.7, QColor(56, 189, 248, 70))
-        rim_grad.setColorAt(1.0, QColor(255, 255, 255, 25))
-        p.setPen(QPen(rim_grad, 1.3))
-        p.drawPath(bg_path)
-
-    # ── Events, Hotkey & Morphing Animation ──────────────────────────
-    def _register_global_hotkey(self):
+    def _open_settings_window(self):
         try:
-            u32 = ctypes.windll.user32
-            u32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
-            u32.RegisterHotKey.restype = wintypes.BOOL
-            u32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
-            u32.UnregisterHotKey.restype = wintypes.BOOL
+            if self._settings_win is None:
+                from .settings_window import SettingsWindow
+                self._settings_win = SettingsWindow(self.cfg, self.wallpaper)
+                self._settings_win.appearance_changed.connect(self._on_appearance_changed)
+                self._settings_win.island_behavior_changed.connect(self._on_behavior_changed)
+                self._settings_win.taskbar_changed.connect(self._sync_taskbar_config)
+                self._settings_win.widgets_changed.connect(self._sync_companions)
 
-            self._hk_filter = _HotkeyFilter(lambda: self.collapse() if self.is_expanded else self.expand())
-            app = QApplication.instance()
-            if app:
-                app.installNativeEventFilter(self._hk_filter)
-            self._hotkey_registered = bool(u32.RegisterHotKey(None, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("Q")))
+            geo = self.display_mgr.primary_geometry()
+            self._settings_win.move(
+                geo.x() + max(20, (geo.width() - self._settings_win.width()) // 2),
+                geo.y() + max(40, (geo.height() - self._settings_win.height()) // 2),
+            )
+            self._settings_win._render_wp_grid()
+            self.collapse()
+            self._settings_win.show()
+            self._settings_win.raise_()
+            self._settings_win.activateWindow()
+            hwnd = int(self._settings_win.winId())
+            QTimer.singleShot(35, lambda h=hwnd: bring_window_to_front(h))
+        except Exception:
+            try:
+                ensure_appdata_dirs()
+                with open(os.path.join(DATA_DIR, "error.log"), "a", encoding="utf-8") as f:
+                    traceback.print_exc(file=f)
+            except Exception:
+                pass
+
+    def _on_appearance_changed(self):
+        self._sync_idle_style_ui()
+        self._apply_primary_geometry(self.display_mgr.primary_geometry(), animate=False)
+        if self.detached_weather is not None:
+            self.detached_weather.refresh_backdrop()
+        if self.detached_stats is not None:
+            self.detached_stats.refresh_backdrop()
+        if self.floating_taskbar is not None:
+            self.floating_taskbar._refresh_backdrop()
+        self.update()
+
+    def _on_behavior_changed(self):
+        self._unregister_hotkeys()
+        self._register_global_hotkeys()
+        self._on_foreground_state_changed(self.awareness.current_state)
+        if self.isVisible():
+            self.appbar_mgr.set_reserved(bool(self.cfg.get("appbar_reserve", False)), logical_height=self.compact_h)
+        self._sync_mode_buttons()
+
+    def _set_widget_flag(self, key: str, value: bool):
+        self.cfg.setdefault("widgets", {})[key] = value
+        save_config(self.cfg)
+        self._sync_companions()
+
+    def _detach_weather_at(self, global_pt: QPoint):
+        wcfg = self.cfg.setdefault("widgets", {})
+        wcfg["detached_weather"] = True
+        wcfg["detached_weather_pos"] = [max(0, global_pt.x() - 80), max(30, global_pt.y() - 36)]
+        save_config(self.cfg)
+        self._sync_companions()
+        self._show_toast("Weather Pinned to Desktop")
+
+    def _detach_stats_at(self, global_pt: QPoint):
+        wcfg = self.cfg.setdefault("widgets", {})
+        wcfg["detached_stats"] = True
+        wcfg["detached_stats_pos"] = [max(0, global_pt.x() - 95), max(30, global_pt.y() - 36)]
+        save_config(self.cfg)
+        self._sync_companions()
+        self._show_toast("Stats Pinned to Desktop")
+
+    def _sync_companions(self):
+        wcfg = self.cfg.get("widgets", {})
+        if wcfg.get("day_clock_enabled", False):
+            self._ensure_day_clock().set_enabled_state(True)
+        elif self.day_clock is not None:
+            self.day_clock.set_enabled_state(False)
+
+        if wcfg.get("detached_weather", False):
+            dw = self._ensure_detached_weather()
+            pos = wcfg.get("detached_weather_pos", [72, 340])
+            dw.move(int(pos[0]), int(pos[1]))
+            if self._weather_data:
+                dw.update_weather(self._weather_data)
+            dw.show()
+        elif self.detached_weather is not None:
+            self.detached_weather.hide()
+
+        if wcfg.get("detached_stats", False):
+            ds = self._ensure_detached_stats()
+            pos = wcfg.get("detached_stats_pos", [260, 340])
+            ds.move(int(pos[0]), int(pos[1]))
+            ds.show()
+        elif self.detached_stats is not None:
+            self.detached_stats.hide()
+
+        if wcfg.get("game_bar_enabled", False):
+            gb = self._ensure_game_bar()
+            gb._reposition()
+            gb.show()
+        elif self.game_bar is not None:
+            self.game_bar.hide()
+
+        self._sync_taskbar_config()
+        self._sync_telemetry_flags()
+
+    # ── Global Hotkeys & Input Events ────────────────────────────────
+    def _register_global_hotkeys(self):
+        if not hasattr(self, "_native_filter"):
+            self._native_filter = _NativeEventFilter(
+                on_toggle=lambda: self.collapse() if self.is_expanded else self.expand(),
+                on_mic=self._toggle_mic_mute,
+                on_display_change=self.display_mgr.schedule_refresh,
+            )
+            self._app.installNativeEventFilter(self._native_filter)
+        try:
+            self._hotkey_registered = bool(
+                _user32.RegisterHotKey(None, HOTKEY_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("Q"))
+            )
         except Exception:
             self._hotkey_registered = False
+        if self.cfg.get("alt_hotkey", True):
+            try:
+                self._alt_hotkey_registered = bool(
+                    _user32.RegisterHotKey(None, HOTKEY_ID_ALT, MOD_ALT | MOD_NOREPEAT, VK_SPACE)
+                )
+            except Exception:
+                self._alt_hotkey_registered = False
+        if self.cfg.get("mic_hotkey", True):
+            try:
+                self._mic_hotkey_registered = bool(
+                    _user32.RegisterHotKey(None, HOTKEY_ID_MIC, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("M"))
+                )
+            except Exception:
+                self._mic_hotkey_registered = False
+
+    def _unregister_hotkeys(self):
+        for flag_attr, hk_id in (("_hotkey_registered", HOTKEY_ID), ("_alt_hotkey_registered", HOTKEY_ID_ALT), ("_mic_hotkey_registered", HOTKEY_ID_MIC)):
+            if getattr(self, flag_attr, False):
+                try:
+                    _user32.UnregisterHotKey(None, hk_id)
+                except Exception:
+                    pass
+                setattr(self, flag_attr, False)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+            self.top_nav.set_active(3, emit=True)
+            if not self.is_expanded:
+                self.expand()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        added = 0
+        for u in event.mimeData().urls():
+            local = u.toLocalFile()
+            if local and os.path.exists(local) and local not in self._shelf_files:
+                self._shelf_files.append(local)
+                added += 1
+        if added:
+            self._shelf_files = self._shelf_files[-20:]
+            self._render_shelf_items()
+            self._show_toast(f"Added {added} to Shelf")
+        event.acceptProposedAction()
 
     def enterEvent(self, event):
+        self.collapse_timer.stop()
         if not self.is_expanded:
             self.expand()
-        self.collapse_timer.stop()
 
     def leaveEvent(self, event):
-        if self.is_expanded and not self.is_pinned:
-            self.collapse_timer.start(450)
+        if self.is_expanded and not self.is_pinned and not self._menu_open and not self._dialog_open:
+            self.collapse_timer.start(340)
 
     def mousePressEvent(self, event):
-        if not self.is_expanded:
+        if event.button() == Qt.MouseButton.LeftButton and not self.is_expanded:
             self.expand()
         super().mousePressEvent(event)
 
@@ -727,27 +1613,54 @@ class OriginIslandWindow(QWidget):
         super().keyPressEvent(event)
 
     def _any_slider_dragging(self) -> bool:
-        return self.slider_vol._dragging or self.slider_bri._dragging or self.timeline_slider._dragging
+        t1 = 1 in self._tab_built and self.timeline_slider._dragging
+        t2 = 2 in self._tab_built and (self.slider_vol._dragging or self.slider_bri._dragging)
+        return t1 or t2
 
     def _check_auto_collapse(self):
-        if self.is_pinned or self._menu_open or QApplication.activePopupWidget() is not None or self._any_slider_dragging():
-            if self.is_expanded and not self.is_pinned:
-                self.collapse_timer.start(450)
+        if not self.is_expanded or self.is_pinned or self._menu_open or self._dialog_open:
             return
-        if not self.rect().contains(self.mapFromGlobal(QCursor.pos())):
+        if self._any_slider_dragging():
+            self.collapse_timer.start(320)
+            return
+        if not self.geometry().contains(QCursor.pos()):
             self.collapse()
 
     def _toggle_pin(self):
         self.is_pinned = not self.is_pinned
-        self.pin_btn.setProperty("pinned", "true" if self.is_pinned else "false")
-        self.pin_btn.style().unpolish(self.pin_btn)
-        self.pin_btn.style().polish(self.pin_btn)
-        self._show_toast("📌 Pinned Open" if self.is_pinned else "📌 Unpinned")
+        self.top_nav.set_pinned(self.is_pinned)
+        self._show_toast("Pinned" if self.is_pinned else "Unpinned")
 
-    def _show_toast(self, text: str, duration_ms: int = 2000):
-        self.hdr_toast.setText(text)
-        self.hdr_toast.setVisible(True)
+    def _show_toast(self, text: str, duration_ms: int = 1800):
+        self.top_nav.status_badge.setText(f"● {text}")
         self._toast_timer.start(duration_ms)
+
+    def _show_mini_hud(self, icon_name: str, text: str, pct: int | None = None, duration_ms: int = 1700):
+        """Show transient NotchPixel-style Volume/Brightness/Mic confirmation in the compact pill."""
+        if self.is_expanded or self.is_stealth:
+            return
+        self.hud_icon.setPixmap(svg_pixmap(icon_name, "#F8FAFC" if "off" not in icon_name and "mute" not in icon_name else "#F87171", 13))
+        if pct is None:
+            self.hud_bar.setVisible(False)
+        else:
+            self.hud_bar.setVisible(True)
+            self.hud_bar.setValue(max(0, min(100, pct)))
+        self.hud_lbl.setText(text)
+        self.compact_stack.setCurrentIndex(1)
+        if not self.is_hud:
+            self.is_hud = True
+            if not self.isVisible():
+                self.show()
+            self._animate_to(self._target_rect_for_state(), 160, QEasingCurve.Type.OutCubic)
+        self._hud_timer.start(duration_ms)
+
+    def _clear_mini_hud(self):
+        if not self.is_hud:
+            return
+        self.is_hud = False
+        self.compact_stack.setCurrentIndex(0)
+        if not self.is_expanded and not self.is_stealth:
+            self._animate_to(self._target_rect_for_state(), 180, QEasingCurve.Type.OutCubic)
 
     def _reveal_expanded_panel(self):
         if self.is_expanded:
@@ -758,52 +1671,152 @@ class OriginIslandWindow(QWidget):
             self.expanded_panel.setVisible(True)
         else:
             self.expanded_panel.setVisible(False)
-            self.compact_bar.setVisible(True)
+            self.setMinimumSize(0, 0)
+            self.compact_bar.setVisible(not self.is_stealth)
+            QTimer.singleShot(350, self._trim_memory)
 
     def expand(self):
         if self.is_expanded:
             return
+        if not self.isVisible():
+            self.show()
+        set_click_through(int(self.winId()), False)
         self.is_expanded = True
+        self.is_stealth = False
+        self.is_hud = False
         self.compact_bar.setVisible(False)
         self.expanded_panel.setVisible(False)
-        self._reveal_timer.start(115)
-        self._sync_audio_state()
-        self._refresh_bluetooth_state()
+        self.bento_calendar.refresh()
+        self._sync_telemetry_flags()
+        QTimer.singleShot(220, lambda: (self.vpn.check_status(force_cli=True), self.bluetooth.refresh()))
+        if self.pages.currentIndex() == 2 and 2 in self._tab_built and self.ctrl_stack.currentIndex() == 2:
+            self._refresh_app_mixer()
 
-        self.anim.stop()
-        self.anim.setDuration(290)
-        curve = QEasingCurve(QEasingCurve.Type.OutBack)
-        curve.setOvershoot(1.28)
-        self.anim.setEasingCurve(curve)
-        self.anim.setStartValue(self.geometry())
-        self.anim.setEndValue(QRect(self.expanded_x, self.expanded_y, self.expanded_w, self.expanded_h))
-        self.anim.start()
+        self._animate_to(self._target_rect_for_state(), 185, QEasingCurve.Type.OutExpo)
 
     def collapse(self):
         if not self.is_expanded:
             return
         self.is_expanded = False
+        self.is_hud = False
+        self.compact_stack.setCurrentIndex(0)
         self._reveal_timer.stop()
         self.expanded_panel.setVisible(False)
-        self.compact_bar.setVisible(True)
+        self._sync_telemetry_flags()
 
-        self.anim.stop()
-        self.anim.setDuration(220)
-        self.anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
-        self.anim.setStartValue(self.geometry())
-        self.anim.setEndValue(QRect(self.compact_x, self.compact_y, self.compact_w, self.compact_h))
-        self.anim.start()
+        fg = self.awareness.current_state
+        should_stealth = (
+            fg == "maximized"
+            and self.cfg.get("notch_mode") == "auto_stealth"
+            and not self.cfg.get("appbar_reserve", False)
+        )
+        self.is_stealth = should_stealth
+        self.compact_bar.setVisible(False)
+        self._animate_to(self._target_rect_for_state(), 160, QEasingCurve.Type.OutCubic)
 
-    # ── Initialization & Workers ─────────────────────────────────────
+        if self.isVisible():
+            set_click_through(int(self.winId()), should_stealth)
+        if fg in ("fullscreen", "d3d_fullscreen") and not self.cfg.get("appbar_reserve", False):
+            QTimer.singleShot(215, self._hide_if_fullscreen)
+
+    def _hide_if_fullscreen(self):
+        if (
+            not self.is_expanded
+            and self.awareness.current_state in ("fullscreen", "d3d_fullscreen")
+            and not self.cfg.get("appbar_reserve", False)
+        ):
+            self.hide()
+
+    # ── Foreground & Stealth State ───────────────────────────────────
+    def _on_foreground_state_changed(self, fg_state: str):
+        self.wallpaper.on_foreground_state(fg_state)
+        if self.floating_taskbar is not None:
+            self.floating_taskbar.on_foreground_state(fg_state)
+        if self.is_expanded or self.cfg.get("appbar_reserve", False):
+            return
+
+        if fg_state in ("fullscreen", "d3d_fullscreen"):
+            self.hide()
+            return
+
+        if not self.isVisible():
+            self.show()
+
+        want_stealth = (fg_state == "maximized" and self.cfg.get("notch_mode") == "auto_stealth")
+        if want_stealth != self.is_stealth:
+            self.is_stealth = want_stealth
+            self.compact_bar.setVisible(False)
+            set_click_through(int(self.winId()), want_stealth)
+            self._animate_to(self._target_rect_for_state(), 180, QEasingCurve.Type.OutCubic)
+            self.update()
+
+    def _on_stealth_dwell(self):
+        if not self.is_expanded and (self.is_stealth or self.awareness.current_state == "fullscreen"):
+            self.expand()
+
+    def _toggle_stealth_mode(self):
+        cur = self.cfg.get("notch_mode", "auto_stealth")
+        new_mode = "always_visible" if cur == "auto_stealth" else "auto_stealth"
+        self.cfg["notch_mode"] = new_mode
+        save_config(self.cfg)
+        self._sync_mode_buttons()
+        self._on_foreground_state_changed(self.awareness.current_state)
+        self._show_toast("Auto-Stealth On" if new_mode == "auto_stealth" else "Always Visible")
+
+    def _sync_idle_style_ui(self):
+        style = self.cfg.get("idle_style", "clock")
+        use_eyes = (style == "eyes") and not self.active_media_session
+        self.compact_eyes.setVisible(use_eyes)
+        self.compact_eyes.set_active(use_eyes)
+        self.compact_title.setVisible(not use_eyes or self.active_media_session)
+
+    def _sync_mode_buttons(self):
+        if 2 not in self._tab_built:
+            return
+        stealth_on = self.cfg.get("notch_mode", "auto_stealth") == "auto_stealth"
+        self.tile_stealth.set_state("Auto" if stealth_on else "Always", active=stealth_on)
+
+    def _on_tab_selected(self, index: int):
+        self._ensure_tab_built(index)
+        self.pages.setCurrentIndex(index)
+        self._sync_telemetry_flags()
+        if index == 2 and self.ctrl_stack.currentIndex() == 2:
+            self._refresh_app_mixer()
+        self.update()
+
+    def _sync_telemetry_flags(self):
+        if hasattr(self, "telemetry_worker"):
+            wcfg = self.cfg.get("widgets", {})
+            sample_audio = self.is_expanded and self.pages.currentIndex() in (1, 2)
+            sample_procs = self.is_expanded and self.pages.currentIndex() == 6
+            sample_gpu = (
+                (self.is_expanded and self.pages.currentIndex() in (0, 6))
+                or bool(wcfg.get("detached_stats", False))
+                or bool(wcfg.get("game_bar_enabled", False))
+            )
+            self.telemetry_worker.set_detail_flags(sample_audio, sample_procs, sample_gpu)
+
+    # ── Workers & Startup ────────────────────────────────────────────
     def _init_controllers(self):
-        self._sync_audio_state()
-        self._refresh_mic_state()
-        self.slider_bri.setValue(get_initial_brightness())
-        self._check_vpn_status()
-        self._refresh_bluetooth_state()
+        pct, muted, name = self.audio.get_speaker_state()
+        self._last_spk_pct = pct
+        self._last_spk_muted = muted
+        self._apply_audio_ui(pct, muted, name)
+
+        avail, mic_muted, _ = self.audio.get_mic_state()
+        self._last_mic_muted = mic_muted
+        self._apply_mic_ui(avail, mic_muted)
+
+        self._last_bri_pct = get_initial_brightness()
+        if 2 in self._tab_built:
+            self.slider_bri.setValue(self._last_bri_pct)
+        self._sync_mode_buttons()
+        self._update_pomodoro_ui()
 
     def _start_workers(self):
-        self.media_worker = MediaWorker()
+        self.media_worker = MediaWorker(
+            ignored_title_fn=lambda: os.path.basename(self.cfg.get("wallpaper", {}).get("active_path", "") or "")
+        )
         self.media_worker.media_updated.connect(self._on_media_updated)
         self.media_worker.start()
 
@@ -811,74 +1824,161 @@ class OriginIslandWindow(QWidget):
         self.telemetry_worker.telemetry_updated.connect(self._on_telemetry_updated)
         self.telemetry_worker.start()
 
-    # ── Media Studio ─────────────────────────────────────────────────
+        self.vpn.check_status(force_cli=False)
+        self.bluetooth.refresh()
+        self.weather.start()
+
+    # ── Weather Callbacks ────────────────────────────────────────────
+    def _on_weather_location_resolved(self, lat: float, lon: float, city: str):
+        self.cfg["weather_lat"] = lat
+        self.cfg["weather_lon"] = lon
+        self.cfg["weather_city"] = city
+        save_config(self.cfg)
+
+    def _on_weather_updated(self, w: dict):
+        if w.get("ok"):
+            self._weather_data = w
+            temp = w.get("temp_c", "--")
+            hi = w.get("temp_hi", temp)
+            lo = w.get("temp_lo", temp)
+            cond = w.get("cond", "Clear")
+            icon_name = w.get("icon", "cloud")
+            self._weather_temp_str = f"{temp}°C"
+
+            self.bento_temp.setText(f"{temp}°")
+            self.bento_cond.setText(cond)
+            self.bento_hl.setText(f"H {hi}°  L {lo}°")
+            self.bento_w_icon.setPixmap(svg_pixmap(icon_name, "#FBBF24" if icon_name == "sun" else "#38BDF8", 16))
+            if not self.active_media_session:
+                self._update_compact_title("")
+            if self.detached_weather is not None:
+                self.detached_weather.update_weather(w)
+
+    # ── Media, Ambient Glow & Synced Lyrics ──────────────────────────
     def _on_media_updated(self, data: dict):
+        self._last_media_data = {k: v for k, v in data.items() if k != "thumb_bytes"}
+        tab1 = 1 in self._tab_built
         has_session = data.get("has_session", False)
+        was_active = self.active_media_session
         self.active_media_session = has_session
         is_playing = data.get("is_playing", False)
         self.media_is_playing = is_playing
 
-        self.col1_wave.set_playing(is_playing)
         self.compact_wave.set_playing(is_playing)
+        if tab1:
+            self.media_wave.set_playing(is_playing)
 
         if has_session:
             title = data.get("title", "Unknown Track")
             artist = data.get("artist", "Unknown Artist")
             app_name = data.get("app", "Media")
-            self.c1_lbl.setText(f"MEDIA • {app_name.upper()}")
-            self.track_title.setText(title)
-            self.track_artist.setText(artist)
+            track_changed = data.get("track_changed", False)
+            if track_changed:
+                self._seek_guard_until = 0.0
+            in_seek_guard = (time.monotonic() < self._seek_guard_until)
+            if not in_seek_guard:
+                self._media_pos = data.get("position", 0.0)
+            self._media_duration = data.get("duration", 0.0)
 
-            if is_playing:
-                fm = QFontMetrics(self.compact_title.font())
-                max_w = max(110, self.compact_title.width() - 4)
-                self.compact_title.setText(fm.elidedText(f"{title}", Qt.TextElideMode.ElideRight, max_w))
-            else:
-                self.compact_title.setText("✦ ORIGIN ISLAND")
+            self.home_title.setText(title)
+            self.home_artist.setText(f"{artist}")
+            icon_name = "pause" if is_playing else "play"
+            self.home_btn_play.setIcon(svg_icon(icon_name, "#FFFFFF", 13))
 
-            self.btn_play.setText("⏸" if is_playing else "▶")
+            if tab1:
+                self.media_app_lbl.setText(f"MEDIA • {app_name.upper()}")
+                self.media_title.setText(title)
+                self.media_artist.setText(artist)
+                self.btn_play.setIcon(svg_icon(icon_name, "#FFFFFF", 15))
+                if self._media_duration > 0:
+                    self.timeline_slider.setInteractive(True)
+                    if not self.timeline_slider._dragging and not in_seek_guard:
+                        pct = int(min(100, max(0, (self._media_pos / self._media_duration) * 100)))
+                        self.timeline_slider.setValue(pct)
+                        rem = max(0.0, self._media_duration - self._media_pos)
+                        self.timeline_slider.setLabelOverride(f"{format_duration(self._media_pos)} / -{format_duration(rem)}")
+                else:
+                    self.timeline_slider.setInteractive(False)
+                    self.timeline_slider.setValue(0)
+                    self.timeline_slider.setLabelOverride("--:-- / --:--")
 
-            pos = data.get("position", 0.0)
-            dur = data.get("duration", 0.0)
-            self._media_duration = dur
-            if dur > 0:
-                self.timeline_slider.setInteractive(True)
-                if not self.timeline_slider._dragging:
-                    pct = int(min(100, max(0, (pos / dur) * 100)))
-                    self.timeline_slider.setValue(pct)
-                    self.timeline_slider.setLabelOverride(f"{format_duration(pos)} / {format_duration(dur)}")
-            else:
+            thumb_bytes = data.get("thumb_bytes")
+            if thumb_bytes:
+                pix = QPixmap()
+                if pix.loadFromData(thumb_bytes) and not pix.isNull():
+                    self._accent_color = extract_accent_color(pix)
+                    self._backdrop_pix = pix.scaled(
+                        160, 80,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self._last_art_pix = pix.scaled(
+                        64, 64,
+                        Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self.home_art.setPixmap(self._round_pixmap(self._last_art_pix, 30, 7))
+                    self.compact_thumb.setPixmap(self._round_pixmap(self._last_art_pix, 18, 5))
+                    self.compact_thumb.setVisible(True)
+                    if tab1:
+                        self.media_art.setPixmap(self._round_pixmap(self._last_art_pix, 56, 12))
+                    self.update()
+            elif track_changed:
+                self._reset_artwork()
+                self.update()
+
+            if track_changed:
+                self._current_track_key = f"{artist}||{title}"
+                self._synced_lyrics = []
+                self._plain_lyrics = []
+                self._active_lyric_idx = -1
+                self._render_lyrics_empty("Searching lyrics...")
+                self.lyrics.fetch(artist, title)
+            self._update_compact_title(title)
+            self._sync_lyric_highlight()
+        else:
+            self._media_pos = 0.0
+            self._media_duration = 0.0
+            self._current_track_key = ""
+            self.home_title.setText("No Media Active")
+            self.home_artist.setText("Play audio in any app")
+            self.home_btn_play.setIcon(svg_icon("play", "#FFFFFF", 13))
+            if tab1:
+                self.media_app_lbl.setText("MEDIA STUDIO")
+                self.media_title.setText("No Media Active")
+                self.media_artist.setText("Play audio or video in any app")
                 self.timeline_slider.setInteractive(False)
                 self.timeline_slider.setValue(0)
                 self.timeline_slider.setLabelOverride("--:-- / --:--")
-
+                self.btn_play.setIcon(svg_icon("play", "#FFFFFF", 15))
             if data.get("track_changed", False):
-                thumb_bytes = data.get("thumb_bytes", None)
-                if thumb_bytes:
-                    pix = QPixmap()
-                    if pix.loadFromData(thumb_bytes):
-                        self.album_art.setPixmap(self._round_pixmap(pix, 74, 14))
-                        self.compact_thumb.setPixmap(self._round_pixmap(pix, 22, 11))
-                        self.compact_thumb.setVisible(True)
-                        return
-                self.album_art.setPixmap(QPixmap())
-                self.album_art.setText("💿")
-                self.compact_thumb.setVisible(False)
-            return
+                self._reset_artwork()
+                self._render_lyrics_empty("Play a track for synced lyrics")
+                self.update()
+            self._update_compact_title("")
 
-        self._media_duration = 0.0
-        self.c1_lbl.setText("MEDIA STUDIO")
-        self.timeline_slider.setInteractive(False)
-        self.timeline_slider.setValue(0)
-        self.timeline_slider.setLabelOverride("--:-- / --:--")
-        self.track_title.setText("No Media Active")
-        self.track_artist.setText("Play audio or video in any app")
-        self.compact_title.setText("✦ ORIGIN ISLAND")
-        self.btn_play.setText("⏯")
-        if data.get("track_changed", False):
-            self.album_art.setPixmap(QPixmap())
-            self.album_art.setText("💿")
-            self.compact_thumb.setVisible(False)
+        self._sync_idle_style_ui()
+        if was_active != has_session and not self.is_expanded and not self.is_stealth and not self.is_hud:
+            self._animate_to(self._target_rect_for_state(), 200, QEasingCurve.Type.OutCubic)
+
+    def _reset_artwork(self):
+        self._accent_color = QColor(DEFAULT_ACCENT)
+        self._backdrop_pix = None
+        self._last_art_pix = None
+        self.home_art.setPixmap(svg_pixmap("music", "#FFFFFF", 14))
+        if 1 in self._tab_built:
+            self.media_art.setPixmap(svg_pixmap("music", "#FFFFFF", 22))
+        self.compact_thumb.setVisible(False)
+
+    def _update_compact_title(self, title: str):
+        if self.active_media_session and title:
+            fm = QFontMetrics(self.compact_title.font())
+            self.compact_title.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            self.compact_title.setText(fm.elidedText(title, Qt.TextElideMode.ElideRight, 180))
+        else:
+            self.compact_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            clk = datetime.now().strftime("%I:%M %p")
+            self.compact_title.setText(f"{clk} • {self._weather_temp_str}" if self._weather_temp_str else clk)
 
     @staticmethod
     def _round_pixmap(pix: QPixmap, size: int, radius: float) -> QPixmap:
@@ -894,508 +1994,719 @@ class OriginIslandWindow(QWidget):
         p.end()
         return rounded
 
+    def _on_lyrics_ready(self, track_key: str, synced: list, plain: list):
+        if track_key != self._current_track_key:
+            return
+        self._synced_lyrics = synced
+        self._plain_lyrics = plain
+        self._active_lyric_idx = -1
+        if 1 not in self._tab_built:
+            return
+        self._clear_layout(self.lyrics_layout)
+        self._lyric_labels = []
+        lines = [ln for _, ln in synced] if synced else plain
+        if not lines:
+            self._render_lyrics_empty("No lyrics found")
+            return
+        for ln in lines:
+            lbl = QLabel(ln)
+            lbl.setWordWrap(True)
+            lbl.setFont(QFont("Segoe UI", 9, QFont.Weight.DemiBold if synced else QFont.Weight.Normal))
+            lbl.setStyleSheet("color: #64748B; padding: 1px 0;")
+            self.lyrics_layout.addWidget(lbl)
+            self._lyric_labels.append(lbl)
+        self.lyrics_layout.addStretch(1)
+        self._sync_lyric_highlight()
+
+    def _render_lyrics_empty(self, msg: str):
+        if 1 not in self._tab_built:
+            return
+        self._clear_layout(self.lyrics_layout)
+        self._lyric_labels = []
+        lbl = QLabel(msg)
+        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        lbl.setWordWrap(True)
+        lbl.setFont(QFont("Segoe UI", 8))
+        lbl.setStyleSheet("color: #64748B;")
+        self.lyrics_layout.addStretch(1)
+        self.lyrics_layout.addWidget(lbl)
+        self.lyrics_layout.addStretch(1)
+
+    def _sync_lyric_highlight(self):
+        if 1 not in self._tab_built or not self._synced_lyrics or not self._lyric_labels:
+            return
+        idx = -1
+        for i, (t_sec, _) in enumerate(self._synced_lyrics):
+            if self._media_pos + 0.2 >= t_sec:
+                idx = i
+            else:
+                break
+        if idx == self._active_lyric_idx:
+            return
+        if 0 <= self._active_lyric_idx < len(self._lyric_labels):
+            self._lyric_labels[self._active_lyric_idx].setStyleSheet("color: #64748B; padding: 1px 0;")
+        self._active_lyric_idx = idx
+        if 0 <= idx < len(self._lyric_labels):
+            active_lbl = self._lyric_labels[idx]
+            active_lbl.setStyleSheet("color: #F8FAFC; font-weight: bold; padding: 1px 0;")
+            self.lyrics_scroll.ensureWidgetVisible(active_lbl, 0, 40)
+
     def _on_timeline_preview(self, pct: int):
         if self._media_duration > 0 and self.timeline_slider._dragging:
             target = (pct / 100.0) * self._media_duration
-            self.timeline_slider.setLabelOverride(f"{format_duration(target)} / {format_duration(self._media_duration)}")
+            rem = max(0.0, self._media_duration - target)
+            self.timeline_slider.setLabelOverride(f"{format_duration(target)} / -{format_duration(rem)}")
 
     def _on_media_seek(self, pct: int):
-        if not HAS_WINSDK or self._media_duration <= 0:
+        if self._media_duration > 0:
+            target = (pct / 100.0) * self._media_duration
+            self._media_pos = target
+            self._seek_guard_until = time.monotonic() + 1.0
+            rem = max(0.0, self._media_duration - target)
+            self.timeline_slider.setValue(pct)
+            self.timeline_slider.setLabelOverride(f"{format_duration(target)} / -{format_duration(rem)}")
+            self._sync_lyric_highlight()
+            ticks = int(target * 10_000_000)
+            self.media_worker.enqueue_command("seek", ticks)
+
+    # ── Audio, Per-App Mixer, Brightness & Mini HUD ──────────────────
+    def _switch_ctrl_view(self, stack_idx: int):
+        self.ctrl_stack.setCurrentIndex(stack_idx)
+        self.btn_ctrl_tiles.setProperty("active", "true" if stack_idx in (0, 1) else "false")
+        self.btn_ctrl_mixer.setProperty("active", "true" if stack_idx == 2 else "false")
+        for b in (self.btn_ctrl_tiles, self.btn_ctrl_mixer):
+            b.style().unpolish(b)
+            b.style().polish(b)
+        self.btn_mixer_refresh.setVisible(stack_idx == 2)
+        if stack_idx == 2:
+            self._refresh_app_mixer()
+
+    def _refresh_app_mixer(self):
+        self._clear_layout(self.mixer_layout)
+        sessions = self.audio.list_app_sessions()
+        if not sessions:
+            lbl = QLabel("No active audio applications playing right now.")
+            lbl.setFont(QFont("Segoe UI", 8))
+            lbl.setStyleSheet("color: #64748B;")
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.mixer_layout.addStretch(1)
+            self.mixer_layout.addWidget(lbl)
+            self.mixer_layout.addStretch(1)
             return
-        target_ticks = int(((pct / 100.0) * self._media_duration) * 10_000_000)
 
-        def _worker():
-            try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                async def _seek():
-                    mgr = await MediaManager.request_async()
-                    cur = mgr.get_current_session()
-                    if cur:
-                        await cur.try_change_playback_position_async(target_ticks)
-                loop.run_until_complete(_seek())
-                loop.close()
-            except Exception:
-                pass
+        for s in sessions[:10]:
+            pid = s["pid"]
+            row_w = QWidget()
+            row = QHBoxLayout(row_w)
+            row.setContentsMargins(2, 1, 2, 1)
+            row.setSpacing(6)
 
-        threading.Thread(target=_worker, daemon=True).start()
+            nm = QLabel(s["name"][:16])
+            nm.setFixedWidth(98)
+            nm.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+            nm.setStyleSheet("color: #E2E8F0;")
+            row.addWidget(nm)
 
-    def _dispatch_media_action(self, action_name: str):
-        if not HAS_WINSDK:
+            mbtn = QPushButton()
+            mbtn.setFixedSize(20, 20)
+            mbtn.setCursor(Qt.CursorShape.PointingHandCursor)
+            mbtn.setIcon(svg_icon("mute" if s["muted"] else "volume", "#F472B6" if s["muted"] else "#CBD5E1", 10))
+            mbtn.setStyleSheet("QPushButton { background: rgba(255,255,255,0.06); border: none; border-radius: 10px; }")
+            mbtn.clicked.connect(lambda _c=False, p=pid: self._toggle_app_mute(p))
+            row.addWidget(mbtn)
+
+            sl = ThickLiquidSlider("volume", s["volume_pct"], "#6366F1", "#38BDF8", height=18)
+            sl.valueChanged.connect(lambda v, p=pid: self.audio.set_app_volume(p, v))
+            row.addWidget(sl, 1)
+            self.mixer_layout.addWidget(row_w)
+        self.mixer_layout.addStretch(1)
+
+    def _toggle_app_mute(self, pid: int):
+        self.audio.toggle_app_mute(pid)
+        self._refresh_app_mixer()
+
+    def _apply_audio_ui(self, pct: int, muted: bool, name: str):
+        self._last_audio_state = (pct, muted, name)
+        if 2 not in self._tab_built:
             return
-
-        def _worker():
-            try:
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                async def _act():
-                    mgr = await MediaManager.request_async()
-                    cur = mgr.get_current_session()
-                    if cur:
-                        if action_name == "play_pause":
-                            await cur.try_toggle_play_pause_async()
-                        elif action_name == "next":
-                            await cur.try_skip_next_async()
-                        elif action_name == "prev":
-                            await cur.try_skip_previous_async()
-                loop.run_until_complete(_act())
-                loop.close()
-            except Exception:
-                pass
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    # ── Audio & Microphone ───────────────────────────────────────────
-    def _set_elided_audio_label(self, friendly_name: str):
-        full = f"🔊 Output: {friendly_name}"
+        if not self.slider_vol._dragging:
+            self.slider_vol.setValue(pct)
+        self.btn_mute.setIcon(svg_icon("mute" if muted else "volume", "#F8FAFC", 12))
         fm = QFontMetrics(self.audio_dev_pill.font())
-        max_w = max(140, self.audio_dev_pill.width() - 20)
-        self.audio_dev_pill.setText(fm.elidedText(full, Qt.TextElideMode.ElideRight, max_w))
-        self.audio_dev_pill.setToolTip(full)
+        self.audio_dev_pill.setText(fm.elidedText(name, Qt.TextElideMode.ElideRight, 95))
+        self.audio_dev_pill.setToolTip(f"Output: {name}")
 
-    def _sync_audio_state(self):
-        if self.slider_vol._dragging:
+    def _apply_mic_ui(self, avail: bool, muted: bool):
+        self._last_mic_state = (avail, muted)
+        if 2 not in self._tab_built:
             return
-        pct, muted, name = self.audio.get_speaker_state()
-        self.slider_vol.setValue(pct)
-        self.btn_mute.setText("🔇" if muted else "🔊")
-        self._set_elided_audio_label(name)
+        if not avail:
+            self.tile_mic.set_icon_name("mic_off")
+            self.tile_mic.set_state("N/A", active=False)
+        elif muted:
+            self.tile_mic.set_icon_name("mic_off")
+            self.tile_mic.set_state("Muted", active=False, color="#F87171")
+        else:
+            self.tile_mic.set_icon_name("mic")
+            self.tile_mic.set_state("Live", active=True)
 
     def _show_audio_devices_menu(self):
         devices, current_id = self.audio.list_output_devices()
         menu = QMenu(self)
         menu.setObjectName("GlassMenu")
-        for dev_id, fname in devices:
-            prefix = "✓ " if dev_id == current_id else "🔊 "
-            act = QAction(f"{prefix}{fname}", menu)
-            act.triggered.connect(lambda _c=False, did=dev_id, fn=fname: self._select_audio_device(did, fn))
-            menu.addAction(act)
-
-        if menu.isEmpty():
-            empty = QAction("No active output devices", menu)
-            empty.setEnabled(False)
-            menu.addAction(empty)
-
+        if not devices:
+            act = menu.addAction("No output endpoints")
+            act.setEnabled(False)
+        else:
+            for dev_id, dev_name in devices:
+                act = menu.addAction(("✓ " if dev_id == current_id else "   ") + dev_name)
+                act.triggered.connect(lambda _c=False, i=dev_id, n=dev_name: self._select_audio_device(i, n))
         self._menu_open = True
         self.collapse_timer.stop()
         try:
-            menu.exec(self.audio_dev_pill.mapToGlobal(QPoint(0, self.audio_dev_pill.height() + 4)))
+            menu.exec(self.audio_dev_pill.mapToGlobal(self.audio_dev_pill.rect().bottomLeft()))
         finally:
             self._menu_open = False
-            if self.is_expanded and not self.is_pinned and not self.rect().contains(self.mapFromGlobal(QCursor.pos())):
-                self.collapse_timer.start(450)
 
     def _select_audio_device(self, dev_id: str, friendly_name: str):
         if self.audio.set_default_output(dev_id):
-            self._sync_audio_state()
-            self._show_toast(f"🔊 {friendly_name[:22]}")
+            self._show_toast(f"Out: {friendly_name[:16]}")
+            pct, muted, name = self.audio.get_speaker_state()
+            self._apply_audio_ui(pct, muted, name)
 
     def _on_volume_changed(self, val: int):
-        muted = self.audio.set_volume(val)
-        self.btn_mute.setText("🔇" if muted else "🔊")
+        self._last_spk_pct = val
+        if self._last_audio_state is not None:
+            self._last_audio_state = (val, self._last_audio_state[1], self._last_audio_state[2])
+        self.audio.set_volume(val)
+        if 2 in self._tab_built:
+            self.btn_mute.setIcon(svg_icon("mute" if val == 0 else "volume", "#F8FAFC", 12))
 
     def _toggle_mute(self):
         muted = self.audio.toggle_mute()
         if muted is not None:
-            self.btn_mute.setText("🔇" if muted else "🔊")
-            self._show_toast("🔇 Muted" if muted else "🔊 Unmuted")
-
-    def _refresh_mic_state(self):
-        avail, muted, name = self.audio.get_mic_state()
-        if not avail:
-            self.tile_mic.set_state("No Mic", active=False)
-        elif muted:
-            self.tile_mic.set_state("Muted", active=False, color="#f87171")
-        else:
-            self.tile_mic.set_state("Live", active=True, accent_rgba="rgba(52, 211, 153, 0.42)", bg_rgba="rgba(16, 185, 129, 0.14)")
+            self._last_spk_muted = muted
+            if self._last_audio_state is not None:
+                self._last_audio_state = (self._last_audio_state[0], muted, self._last_audio_state[2])
+            if 2 in self._tab_built:
+                self.btn_mute.setIcon(svg_icon("mute" if muted else "volume", "#F8FAFC", 12))
+            self._show_toast("Muted" if muted else "Unmuted")
 
     def _toggle_mic_mute(self):
         ok, muted = self.audio.toggle_mic_mute()
         if ok:
-            self._refresh_mic_state()
-            self._show_toast("🎙️ Mic Muted" if muted else "🎙️ Mic Live")
+            self._last_mic_muted = muted
+            self._apply_mic_ui(True, muted)
+            self._show_toast("Mic Muted" if muted else "Mic On")
+            self._show_mini_hud("mic_off" if muted else "mic", "Microphone muted" if muted else "Microphone on", pct=None)
         else:
-            self._show_toast("🎙️ No active mic")
+            self._show_toast("No Mic")
 
-    # ── Brightness ───────────────────────────────────────────────────
     def _on_brightness_changed(self, val: int):
-        if HAS_SBC:
+        with self._bri_lock:
             self._pending_bri = val
-            self._bri_timer.start()
+        self._bri_timer.start()
 
     def _flush_brightness(self):
-        if not HAS_SBC or self._pending_bri is None:
+        with self._bri_lock:
+            val = self._pending_bri
+            self._pending_bri = None
+        if val is None or not HAS_SBC:
             return
-        val = self._pending_bri
-        self._pending_bri = None
+        threading.Thread(target=lambda: set_brightness_value(val), daemon=True).start()
 
-        def _worker():
-            with self._bri_lock:
-                set_brightness_value(val)
+    # ── Focus Timer, VPN, BT, Night Light & Coffee ───────────────────
+    def _adjust_pomodoro(self, delta_mins: int):
+        self.pomodoro_running = False
+        self.pomodoro_mins = max(5, min(90, self.pomodoro_mins + delta_mins))
+        self.pomodoro_total_secs = self.pomodoro_mins * 60
+        self.pomodoro_secs = self.pomodoro_total_secs
+        self.lbl_f_mins.setText(f"{self.pomodoro_mins}m")
+        self._update_pomodoro_ui()
 
-        threading.Thread(target=_worker, daemon=True).start()
+    def _toggle_pomodoro(self):
+        self.pomodoro_running = not self.pomodoro_running
+        if not self.pomodoro_running and self.pomodoro_secs == 0:
+            self.pomodoro_secs = self.pomodoro_total_secs
+        self._update_pomodoro_ui()
 
-    # ── Night Light, Bluetooth & Pomodoro ────────────────────────────
-    def _apply_night_light_ui(self):
-        presets = [
-            ("Off (6500K)", False, "#94a3b8"),
-            ("Read (4200K)", True, "#fbbf24"),
-            ("Cozy (3400K)", True, "#fbbf24"),
-            ("Candle (2600K)", True, "#f97316"),
+    def _reset_pomodoro(self):
+        self.pomodoro_running = False
+        self.pomodoro_secs = self.pomodoro_total_secs
+        self._update_pomodoro_ui()
+
+    def _update_pomodoro_ui(self):
+        m, s = divmod(self.pomodoro_secs, 60)
+        self.focus_ring.update_ring(self.pomodoro_secs, self.pomodoro_total_secs, self.pomodoro_running)
+        self.btn_focus_start.setIcon(svg_icon("pause" if self.pomodoro_running else "play", "#FFFFFF", 10))
+        if self.pomodoro_running:
+            self.compact_focus.setText(f"{m:02d}:{s:02d}")
+            self.compact_focus.setVisible(True)
+        else:
+            self.compact_focus.setVisible(False)
+
+    def _toggle_coffee(self):
+        self.coffee_enabled = not self.coffee_enabled
+        set_coffee_awake(self.coffee_enabled)
+        if 2 in self._tab_built:
+            self.btn_coffee_mini.setProperty("active", "true" if self.coffee_enabled else "false")
+            self.btn_coffee_mini.style().unpolish(self.btn_coffee_mini)
+            self.btn_coffee_mini.style().polish(self.btn_coffee_mini)
+        self._show_toast("Coffee On" if self.coffee_enabled else "Coffee Off")
+
+    def _on_vpn_status(self, connected: bool, details: str):
+        self._last_vpn_state = (connected, details)
+        if 2 not in self._tab_built:
+            return
+        if connected:
+            self.tile_vpn.set_state(details, active=True, color="#FB923C", accent_rgba="rgba(251,146,60,0.45)", bg_rgba="rgba(249,115,22,0.16)")
+        else:
+            self.tile_vpn.set_state("Offline", active=False)
+
+    def _on_bt_state(self, avail: bool, is_on: bool):
+        self._last_bt_state = (avail, is_on)
+        if 2 not in self._tab_built:
+            return
+        if not avail:
+            self.tile_bt.set_state("N/A", active=False)
+        elif is_on:
+            self.tile_bt.set_state("Enabled", active=True, color="#38BDF8", accent_rgba="rgba(56,189,248,0.45)", bg_rgba="rgba(56,189,248,0.15)")
+        else:
+            self.tile_bt.set_state("Off", active=False)
+
+    def _apply_night_light_ui(self, apply_gamma: bool = True):
+        modes = [
+            ("Off", False, None, None, None),
+            ("Warm", True, "#FBBF24", "rgba(251,191,36,0.45)", "rgba(245,158,11,0.16)"),
+            ("Deep", True, "#F97316", "rgba(249,115,22,0.50)", "rgba(234,88,12,0.18)"),
         ]
-        label, is_warm, col = presets[self.gamma_mode]
-        self.tile_night.set_state(
-            label, active=is_warm, color=col,
-            accent_rgba="rgba(251, 191, 36, 0.45)", bg_rgba="rgba(245, 158, 11, 0.15)"
-        )
-        apply_gamma_all_displays(self.gamma_mode)
-        self._show_toast(f"🌙 Night Light: {label}")
+        lbl, active, col, acc, bg = modes[self.gamma_mode]
+        if 2 in self._tab_built:
+            self.tile_night.set_state(lbl, active=active, color=col, accent_rgba=acc, bg_rgba=bg)
+        if apply_gamma:
+            apply_gamma_all_displays(self.gamma_mode)
 
     def _cycle_night_light(self):
-        self.gamma_mode = (self.gamma_mode + 1) % 4
+        self.gamma_mode = (self.gamma_mode + 1) % 3
         self._apply_night_light_ui()
 
     def _reset_night_light(self):
         self.gamma_mode = 0
         self._apply_night_light_ui()
 
-    def _refresh_bluetooth_state(self):
-        query_bluetooth_state(lambda avail, is_on: QTimer.singleShot(0, lambda: self._apply_bt_ui(avail, is_on)))
-
-    def _apply_bt_ui(self, avail: bool, is_on: bool):
-        self._bt_available = avail
-        self._bt_on = is_on
-        if not avail:
-            self.tile_bt.set_state("Unavailable", active=False)
-        elif is_on:
-            self.tile_bt.set_state("On", active=True, color="#60a5fa",
-                                   accent_rgba="rgba(96, 165, 250, 0.45)", bg_rgba="rgba(59, 130, 246, 0.15)")
-        else:
-            self.tile_bt.set_state("Off", active=False)
-
-    def _toggle_bluetooth(self):
-        self.tile_bt.set_state("Switching...", active=False, color="#38bdf8")
-        toggle_bluetooth_radio(lambda ok, new_on: QTimer.singleShot(0, lambda: self._on_bt_toggled(ok, new_on)))
-
-    def _on_bt_toggled(self, ok: bool, new_on: bool):
-        if ok:
-            self._apply_bt_ui(True, new_on)
-            self._show_toast("🔵 Bluetooth On" if new_on else "🔵 Bluetooth Off")
-        else:
-            self._refresh_bluetooth_state()
-
-    def _toggle_pomodoro(self):
-        self.pomodoro_running = not self.pomodoro_running
-        if not self.pomodoro_running and self.pomodoro_secs == 0:
-            self.pomodoro_secs = 25 * 60
-        self._update_pomodoro_ui()
-        self._show_toast("⏱️ Focus Started" if self.pomodoro_running else "⏱️ Focus Paused")
-
-    def _reset_pomodoro(self):
-        self.pomodoro_running = False
-        self.pomodoro_secs = 25 * 60
-        self._update_pomodoro_ui()
-        self._show_toast("⏱️ Focus Reset (25:00)")
-
-    def _update_pomodoro_ui(self):
-        m, s = divmod(self.pomodoro_secs, 60)
-        if self.pomodoro_running:
-            self.tile_focus.set_state(
-                f"{m:02d}:{s:02d} Active", active=True, color="#f472b6",
-                accent_rgba="rgba(244, 114, 182, 0.45)", bg_rgba="rgba(236, 72, 153, 0.15)"
-            )
-            self.compact_focus.setText(f"⏱ {m:02d}:{s:02d}")
-            self.compact_focus.setVisible(True)
-        else:
-            state_lbl = "Ready" if self.pomodoro_secs == 25 * 60 else "Paused"
-            self.tile_focus.set_state(f"{m:02d}:{s:02d} {state_lbl}", active=False)
-            self.compact_focus.setVisible(False)
-
     def _second_tick(self):
         now = datetime.now()
-        self.compact_clock.setText(now.strftime("%I:%M %p"))
-        self.hdr_date.setText(now.strftime("%A, %b %d • %I:%M %p"))
+        if not self.active_media_session:
+            self._update_compact_title("")
+        elif self.media_is_playing and self._media_duration > 0:
+            self._media_pos = min(self._media_duration, self._media_pos + 1.0)
+            if 1 in self._tab_built:
+                if not self.timeline_slider._dragging:
+                    pct = int(min(100, max(0, (self._media_pos / self._media_duration) * 100)))
+                    self.timeline_slider.setValue(pct)
+                    rem = max(0.0, self._media_duration - self._media_pos)
+                    self.timeline_slider.setLabelOverride(f"{format_duration(self._media_pos)} / -{format_duration(rem)}")
+                    self.timeline_slider._tick_phase += 2.5
+                    self.timeline_slider.update()
+                self._sync_lyric_highlight()
 
         if self.pomodoro_running and self.pomodoro_secs > 0:
             self.pomodoro_secs -= 1
             self._update_pomodoro_ui()
             if self.pomodoro_secs == 0:
                 self.pomodoro_running = False
-                self.compact_focus.setVisible(False)
-                self.tile_focus.set_state("Done! 🎉", active=True)
-                self._show_toast("🎉 Focus Session Complete!", 3500)
+                self._update_pomodoro_ui()
+                self._show_toast("Focus Done!", 3200)
 
-        vpn_interval = 3 if self.is_expanded else 8
+        vpn_interval = 6 if self.is_expanded else 15
         if now.second % vpn_interval == 0:
-            self._check_vpn_status()
-        if self.is_expanded and now.second % 2 == 0:
-            self._sync_audio_state()
-            self._refresh_mic_state()
+            self.vpn.check_status(force_cli=False)
 
-    # ── Telemetry ────────────────────────────────────────────────────
+    # ── Telemetry Updates (Bento + System + Desktop Companions) ──────
     def _on_telemetry_updated(self, d: dict):
-        self.hdr_net_pill.setText(f"↓ {d['down_spd']}  ↑ {d['up_spd']}")
-        self.compact_net.setText(f"↓ {d['down_spd']}")
+        self._last_telemetry_data = d
+        cpu = int(d.get("cpu_pct", 0))
+        gpu = int(d.get("gpu_pct", 0))
+        gpu_t = int(d.get("gpu_temp", 0))
+        ram = int(d.get("ram_pct", 0))
+        down_s = d.get("down_spd", "0 KB/s")
+        up_s = d.get("up_spd", "0 KB/s")
 
-        self.gauge_cpu.update_metric(f"{d['cpu_pct']}%", d["cpu_pct"])
-        self.gauge_ram.update_metric(d["ram_txt"], d["ram_pct"])
-
-        plug_str = "⚡ Plugged" if d["bat_plugged"] else "🔋 Battery"
-        secs = d.get("bat_secs", -1)
-        if not d["bat_plugged"] and secs and 0 < secs < 86400:
-            hrs, rem = divmod(secs // 60, 60)
-            plug_str = f"{hrs}h{rem:02d}m left"
-        self.gauge_bat.update_metric(f"{d['bat_pct']}% {plug_str}", d["bat_pct"])
-        self.gauge_disk.update_metric(d["disk_free"], d["disk_pct"])
+        # Bento telemetry card
+        self._bento_bars["CPU"][0].setValue(cpu)
+        self._bento_bars["CPU"][1].setText(f"{cpu}%")
+        self._bento_bars["GPU"][0].setValue(gpu)
+        self._bento_bars["GPU"][1].setText(f"{gpu}% {gpu_t}°" if gpu_t > 0 else f"{gpu}%")
+        self._bento_bars["RAM"][0].setValue(ram)
+        self._bento_bars["RAM"][1].setText(f"{ram}%")
+        self.bento_net_lbl.setText(f"↓ {down_s}   ↑ {up_s}")
 
         wifi_txt = d.get("wifi_txt", "Unknown")
         wifi_ok = d.get("wifi_ok", False)
-        self.tile_wifi.set_state(wifi_txt, active=wifi_ok)
+        self._last_wifi_state = (wifi_txt, wifi_ok)
+        if 2 in self._tab_built:
+            self.tile_wifi.set_state(wifi_txt, active=wifi_ok)
 
-    # ── VPN Controller ───────────────────────────────────────────────
-    def _check_vpn_status(self):
-        if self._vpn_checking:
-            return
-        self._vpn_checking = True
+        if "drives" in d:
+            self._last_drives = d["drives"]
 
-        def _check():
-            is_connected = False
-            details = "Offline"
-            try:
-                if os.path.exists(WARP_CLI):
-                    try:
-                        res = subprocess.run(
-                            [WARP_CLI, "--accept-tos", "status"],
-                            capture_output=True, text=True, timeout=2, creationflags=NO_WINDOW
-                        )
-                        for line in res.stdout.splitlines():
-                            if "Status update:" in line:
-                                status = line.split("Status update:")[1].strip()
-                                if status == "Connected":
-                                    is_connected = True
-                                    details = "WARP Protected"
-                                    break
-                                if status == "Connecting":
-                                    details = "Connecting..."
-                                    break
-                    except Exception:
-                        pass
+        # System tab (built lazily on first visit)
+        if 6 in self._tab_built:
+            self.gauge_cpu.update_metric(f"{cpu}%", cpu)
+            self.gauge_gpu.update_metric(f"{gpu}% • {gpu_t}°C" if gpu_t > 0 else f"{gpu}%", gpu)
+            self.gauge_ram.update_metric(d["ram_txt"], ram)
+            plug_str = "Plugged" if d["bat_plugged"] else "Battery"
+            secs = d.get("bat_secs", -1)
+            if not d["bat_plugged"] and secs and 0 < secs < 86400:
+                hrs, rem = divmod(secs // 60, 60)
+                plug_str = f"{hrs}h{rem:02d}m"
+            self.gauge_bat.update_metric(f"{d['bat_pct']}% {plug_str}", d["bat_pct"])
 
-                if not is_connected and details != "Connecting...":
-                    try:
-                        res = subprocess.run(["rasdial"], capture_output=True, text=True, timeout=2, creationflags=NO_WINDOW)
-                        lines = [l.strip() for l in res.stdout.splitlines() if l.strip()]
-                        if len(lines) > 1 and "No connections" not in lines[0]:
-                            is_connected = True
-                            details = f"Active ({lines[0]})"
-                    except Exception:
-                        pass
+            if "drives" in d:
+                self._update_drive_gauges(d["drives"])
 
-                if not is_connected and details != "Connecting...":
-                    keywords = ("vpn", "wireguard", "wintun", "tap", "tun", "warp", "tailscale", "proton", "nord")
-                    for name, stats in psutil.net_if_stats().items():
-                        if stats.isup and any(k in name.lower() for k in keywords):
-                            is_connected = True
-                            details = f"Active ({name})"
-                            break
-            finally:
-                QTimer.singleShot(0, lambda: self._finish_vpn_check(is_connected, details))
-
-        threading.Thread(target=_check, daemon=True).start()
-
-    def _finish_vpn_check(self, connected: bool, details: str):
-        self._vpn_checking = False
-        self.compact_vpn.setVisible(connected)
-        if connected:
-            self.tile_vpn.set_state(details, active=True)
-        elif details == "Connecting...":
-            self.tile_vpn.set_state(details, active=False, color="#38bdf8")
-        else:
-            self.tile_vpn.set_state("Offline", active=False)
-
-    def _toggle_vpn(self):
-        def _toggle():
-            if os.path.exists(WARP_CLI):
-                try:
-                    res = subprocess.run(
-                        [WARP_CLI, "--accept-tos", "status"],
-                        capture_output=True, text=True, timeout=2, creationflags=NO_WINDOW
-                    )
-                    is_connected = any("Status update: Connected" in l for l in res.stdout.splitlines())
-                    if is_connected:
-                        subprocess.run([WARP_CLI, "--accept-tos", "disconnect"], capture_output=True, timeout=3, creationflags=NO_WINDOW)
-                        QTimer.singleShot(0, lambda: self._show_toast("🛡️ WARP Disconnected"))
+            if "top_procs" in d:
+                procs = d["top_procs"]
+                for idx, (nl, vl) in enumerate(self._proc_rows):
+                    if idx < len(procs):
+                        pr = procs[idx]
+                        nl.setText(pr["name"])
+                        vl.setText(f"{pr['cpu']:.0f}% • {pr['mem_mb']}MB")
                     else:
-                        QTimer.singleShot(0, lambda: self._finish_vpn_check(False, "Connecting..."))
-                        QTimer.singleShot(0, lambda: self._show_toast("🛡️ Connecting WARP..."))
-                        subprocess.run([WARP_CLI, "--accept-tos", "connect"], capture_output=True, timeout=3, creationflags=NO_WINDOW)
-                except Exception:
-                    pass
-            else:
-                try:
-                    res = subprocess.run(["rasdial"], capture_output=True, text=True, timeout=2, creationflags=NO_WINDOW)
-                    if "No connections" not in res.stdout:
-                        subprocess.run(["rasdial", "/disconnect"], capture_output=True, timeout=2, creationflags=NO_WINDOW)
-                except Exception:
-                    pass
+                        nl.setText("—")
+                        vl.setText("")
 
-            time.sleep(0.5)
-            self._check_vpn_status()
+        # Propagate to active detached widgets / taskbar / game bar
+        if self.detached_stats is not None:
+            self.detached_stats.update_telemetry(d)
+        if self.game_bar is not None:
+            self.game_bar.update_telemetry(d)
+        if self.floating_taskbar is not None:
+            self.floating_taskbar.update_telemetry(d)
 
-        threading.Thread(target=_toggle, daemon=True).start()
+        # Volume / Mute change -> Mini HUD in compact notch!
+        if "audio" in d:
+            a = d["audio"]
+            spk_pct, spk_muted = a["spk_pct"], a["spk_muted"]
+            if self._last_spk_pct is not None and (spk_pct != self._last_spk_pct or spk_muted != self._last_spk_muted):
+                self._show_mini_hud(
+                    "mute" if spk_muted or spk_pct == 0 else "volume",
+                    "Muted" if spk_muted else f"{spk_pct}%",
+                    pct=0 if spk_muted else spk_pct,
+                )
+            self._last_spk_pct = spk_pct
+            self._last_spk_muted = spk_muted
+            self._apply_audio_ui(spk_pct, spk_muted, a["spk_name"])
+            self._apply_mic_ui(a["mic_avail"], a["mic_muted"])
 
-    # ── Wi-Fi Scanner Drawer ─────────────────────────────────────────
+    def _update_drive_gauges(self, drives: list[dict]):
+        if len(drives) != len(self._drive_gauges):
+            self._clear_layout(self.drives_layout)
+            self._drive_gauges = []
+            for drv in drives[:3]:
+                g = VitalGauge(f"Drive {drv['label']}", f"{drv['free_gb']} GB Free", drv["pct"], "#F472B6", "#FB7185")
+                self.drives_layout.addWidget(g)
+                self._drive_gauges.append(g)
+        else:
+            for g, drv in zip(self._drive_gauges, drives):
+                g.update_metric(f"{drv['free_gb']} GB Free", drv["pct"], name=f"Drive {drv['label']}")
+
+    # ── Wi-Fi Scanner ────────────────────────────────────────────────
     def _open_wifi_scanner(self):
-        self.col2_stack.setCurrentIndex(1)
+        self._switch_ctrl_view(1)
         self._trigger_wifi_scan()
 
-    def _clear_wifi_list(self):
-        while self.wifi_list_box.count():
-            item = self.wifi_list_box.takeAt(0)
-            if item.widget():
-                item.widget().deleteLater()
-
     def _trigger_wifi_scan(self):
-        self._clear_wifi_list()
-        load_lbl = QLabel("Scanning nearby networks...")
-        load_lbl.setFont(QFont("Segoe UI", 8))
-        load_lbl.setStyleSheet("color: #94a3b8;")
-        self.wifi_list_box.addWidget(load_lbl)
+        if self.wifi_worker is not None and self.wifi_worker.isRunning():
+            return
+        self._clear_layout(self.wifi_list_box)
+        lbl = QLabel("Scanning nearby networks...")
+        lbl.setStyleSheet("color: #94A3B8;")
+        self.wifi_list_box.addWidget(lbl)
+        worker = WifiScanWorker(self)
+        worker.scan_completed.connect(self._on_wifi_scan_completed)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._on_wifi_scan_finished)
+        self.wifi_worker = worker
+        worker.start()
 
-        self.wifi_worker = WifiScanWorker()
-        self.wifi_worker.scan_completed.connect(self._on_wifi_scan_completed)
-        self.wifi_worker.start()
+    def _on_wifi_scan_finished(self):
+        self.wifi_worker = None
 
     def _connect_wifi(self, ssid: str):
-        def _conn():
-            try:
-                subprocess.run(
-                    ["netsh", "wlan", "connect", f"name={ssid}"],
-                    capture_output=True, text=True, timeout=4, creationflags=NO_WINDOW
-                )
-            except Exception:
-                pass
-        threading.Thread(target=_conn, daemon=True).start()
-        self.tile_wifi.set_state("Connecting...", active=False, color="#38bdf8")
-        self._show_toast(f"📶 Connecting to {ssid}")
-        self.col2_stack.setCurrentIndex(0)
+        threading.Thread(
+            target=lambda: subprocess.run(["netsh", "wlan", "connect", f"name={ssid}"], capture_output=True, timeout=4, creationflags=NO_WINDOW),
+            daemon=True,
+        ).start()
+        self.tile_wifi.set_state("Connecting...", active=False, color="#38BDF8")
+        self._switch_ctrl_view(0)
 
     def _on_wifi_scan_completed(self, networks: list):
-        self._clear_wifi_list()
+        self._clear_layout(self.wifi_list_box)
         if not networks:
-            no_lbl = QLabel("No Wi-Fi networks found.")
-            no_lbl.setFont(QFont("Segoe UI", 8))
-            no_lbl.setStyleSheet("color: #94a3b8;")
-            self.wifi_list_box.addWidget(no_lbl)
+            self.wifi_list_box.addWidget(QLabel("No Wi-Fi networks found."))
             return
-
-        for net in networks[:5]:
+        for net in networks[:3]:
             btn = QPushButton()
-            btn.setFixedHeight(28)
-            btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            saved_tag = " • Saved" if net.get("saved") else ""
-            btn.setToolTip(f"Connect to {net['ssid']} ({net['auth']}{saved_tag})")
-            btn.setStyleSheet("""
-                QPushButton {
-                    background: rgba(255, 255, 255, 0.05);
-                    border: 1px solid rgba(255, 255, 255, 0.09);
-                    border-radius: 9px;
-                    padding: 0 8px;
-                    text-align: left;
-                }
-                QPushButton:hover {
-                    background: rgba(56, 189, 248, 0.20);
-                    border-color: rgba(56, 189, 248, 0.45);
-                }
-            """)
+            btn.setFixedHeight(24)
+            btn.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.09); border-radius: 7px; padding: 0 8px; }"
+                "QPushButton:hover { background: rgba(56,189,248,0.18); }"
+            )
             row = QHBoxLayout(btn)
             row.setContentsMargins(6, 0, 6, 0)
-            row.setSpacing(6)
-
-            tag = "★ " if net.get("saved") else "📶 "
-            ssid_lbl = QLabel(f"{tag}{net['ssid']}")
-            ssid_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.Bold))
-            ssid_lbl.setStyleSheet("color: #ffffff;")
-            row.addWidget(ssid_lbl)
-            row.addStretch(1)
-
-            sig_lbl = QLabel(f"{net['signal']}")
-            sig_lbl.setFont(QFont("Segoe UI", 8))
-            sig_lbl.setStyleSheet("color: #38bdf8;")
-            row.addWidget(sig_lbl)
-
+            sl = QLabel(("★ " if net.get("saved") else "") + net["ssid"])
+            sl.setStyleSheet("color: #F8FAFC; font-weight: 600;")
+            row.addWidget(sl, 1)
+            sg = QLabel(net["signal"])
+            sg.setStyleSheet("color: #38BDF8;")
+            row.addWidget(sg)
             ssid = net["ssid"]
             btn.clicked.connect(lambda _c=False, s=ssid: self._connect_wifi(s))
             self.wifi_list_box.addWidget(btn)
 
-    # ── Tools, Scratchpad & Power Dock ───────────────────────────────
-    def _handle_snip(self):
-        trigger_snip()
-        self._show_toast("✂️ Snipping Tool")
+    # ── Eyedropper, Clipboard, Scratchpad, Shelf & Phone QR ──────────
+    def _start_eyedropper(self):
+        self._dialog_open = True
+        self.collapse()
+        QTimer.singleShot(250, self._launch_eyedropper)
 
-    def _handle_clip(self):
-        trigger_clipboard_history()
-        self._show_toast("📋 Clipboard History")
+    def _launch_eyedropper(self):
+        try:
+            screen = self._app.primaryScreen()
+            if screen is None:
+                self._dialog_open = False
+                return
+            ov = EyedropperOverlay(screen.grabWindow(0), screen.geometry())
+            ov.color_picked.connect(self._on_color_picked)
+            ov.cancelled.connect(self._on_eyedropper_cancelled)
+            self._eyedropper = ov
+            ov.show()
+            ov.activateWindow()
+        except Exception:
+            self._dialog_open = False
+
+    def _on_color_picked(self, hex_code: str):
+        self._eyedropper = None
+        self._dialog_open = False
+        self.clipboard.copy_back(hex_code)
+        self.expand()
+        self.top_nav.set_active(4, emit=True)
+        self._show_toast(f"Picked {hex_code}", 2500)
+
+    def _on_eyedropper_cancelled(self):
+        self._eyedropper = None
+        self._dialog_open = False
+        self.expand()
+
+    def _render_clipboard_items(self, items: list[dict]):
+        self._last_clip_items = list(items)
+        if 4 not in self._tab_built:
+            return
+        self._clear_layout(self.clip_list_layout)
+        if not items:
+            lbl = QLabel("Copy text, links, colors, or code...")
+            lbl.setStyleSheet("color: #64748B;")
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.clip_list_layout.addWidget(lbl)
+            self.clip_list_layout.addStretch(1)
+            return
+
+        badge_colors = {
+            "COLOR": ("#F472B6", "rgba(244, 114, 182, 0.16)"),
+            "LINK": ("#38BDF8", "rgba(56, 189, 248, 0.16)"),
+            "CODE": ("#A78BFA", "rgba(167, 139, 250, 0.16)"),
+            "TEXT": ("#94A3B8", "rgba(148, 163, 184, 0.14)"),
+        }
+        for item in items[:15]:
+            text, kind = item["text"], item["kind"]
+            btn = QPushButton()
+            btn.setFixedHeight(24)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setStyleSheet(
+                "QPushButton { background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.07); border-radius: 7px; padding: 0 5px; }"
+                "QPushButton:hover { background: rgba(139,92,246,0.18); }"
+            )
+            row = QHBoxLayout(btn)
+            row.setContentsMargins(4, 0, 4, 0)
+            row.setSpacing(5)
+            fg, bg = badge_colors.get(kind, badge_colors["TEXT"])
+            tag = QLabel(kind)
+            tag.setFont(QFont("Segoe UI", 7, QFont.Weight.Bold))
+            tag.setStyleSheet(f"color: {fg}; background: {bg}; border-radius: 3px; padding: 1px 4px;")
+            row.addWidget(tag)
+            one_line = " ".join(text.splitlines())
+            preview = QLabel(one_line[:28] + ("…" if len(one_line) > 28 else ""))
+            preview.setFont(QFont("Consolas" if kind == "CODE" else "Segoe UI", 8))
+            preview.setStyleSheet("color: #E2E8F0;")
+            row.addWidget(preview, 1)
+            btn.clicked.connect(lambda _c=False, t=text: (self.clipboard.copy_back(t), self._show_toast("Copied")))
+            self.clip_list_layout.addWidget(btn)
+        self.clip_list_layout.addStretch(1)
 
     def _scratchpad_path(self) -> str:
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        return os.path.join(root, "scratchpad.txt")
+        ensure_appdata_dirs()
+        return os.path.join(DATA_DIR, "scratchpad.txt")
 
     def _load_scratchpad(self):
         try:
             p = self._scratchpad_path()
             if os.path.exists(p):
+                self.scratchpad_edit.blockSignals(True)
                 with open(p, "r", encoding="utf-8") as f:
                     self.scratchpad_edit.setPlainText(f.read())
+                self.scratchpad_edit.blockSignals(False)
         except Exception:
             pass
+
+    def _on_scratch_text_changed(self):
+        self.scratch_saved_lbl.setText("Saving...")
+        self._scratch_timer.start()
 
     def _save_scratchpad(self):
         try:
             with open(self._scratchpad_path(), "w", encoding="utf-8") as f:
                 f.write(self.scratchpad_edit.toPlainText())
+            self.scratch_saved_lbl.setText("Saved")
         except Exception:
             pass
 
-    def _action_lock(self):
-        ctypes.windll.user32.LockWorkStation()
-
-    def _action_sleep(self):
+    def _pick_shelf_files(self):
+        self._dialog_open = True
+        self.collapse_timer.stop()
         try:
-            subprocess.Popen(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], creationflags=NO_WINDOW)
+            paths, _ = QFileDialog.getOpenFileNames(self, "Add Files to Drop Shelf", os.path.expanduser("~"))
+        finally:
+            self._dialog_open = False
+        added = 0
+        for p in paths:
+            if p and os.path.exists(p) and p not in self._shelf_files:
+                self._shelf_files.append(p)
+                added += 1
+        if added:
+            self._shelf_files = self._shelf_files[-20:]
+            self._render_shelf_items()
+
+    def _remove_shelf_item(self, path: str):
+        if path in self._shelf_files:
+            self._shelf_files.remove(path)
+            self._render_shelf_items()
+
+    def _clear_shelf(self):
+        self._shelf_files.clear()
+        self._render_shelf_items()
+        self._show_toast("Shelf Cleared")
+
+    def _render_shelf_items(self):
+        if 3 not in self._tab_built:
+            return
+        self._clear_layout(self.shelf_grid)
+        if not self._shelf_files:
+            empty = QLabel("Drag files onto the notch to stage them or swap via QR.")
+            empty.setWordWrap(True)
+            empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            empty.setFont(QFont("Segoe UI", 8))
+            empty.setStyleSheet("color: #64748B; padding: 24px;")
+            self.shelf_grid.addWidget(empty)
+            self.shelf_grid.addStretch(1)
+            return
+        for fpath in self._shelf_files:
+            chip = DropChipWidget(fpath)
+            chip.removed.connect(self._remove_shelf_item)
+            self.shelf_grid.addWidget(chip)
+        self.shelf_grid.addStretch(1)
+
+    def _on_phone_file_received(self, path: str):
+        if path and os.path.exists(path):
+            if path not in self._shelf_files:
+                self._shelf_files.append(path)
+                self._shelf_files = self._shelf_files[-20:]
+                self._render_shelf_items()
+            self._show_toast(f"Received: {os.path.basename(path)[:18]}", 3000)
+
+    def _open_received_folder(self):
+        recv_dir = os.path.join(os.path.expanduser("~"), "Downloads", "OriginIsland")
+        os.makedirs(recv_dir, exist_ok=True)
+        try:
+            os.startfile(recv_dir)
         except Exception:
             pass
+
+    def _toggle_phone_qr(self):
+        pb = self._ensure_phone_bridge()
+        url = pb.ensure_started()
+        pix = pb.qr_pixmap(108)
+        if not pix.isNull():
+            self.qr_img_lbl.setPixmap(pix)
+        self.qr_url_lbl.setText(url.replace("http://", ""))
+        self.btn_qr_start.setText("Refresh QR")
+
+    # ── System Tools & Clean Shutdown ────────────────────────────────
+    def _handle_snip(self):
+        self.collapse()
+        QTimer.singleShot(250, trigger_snip)
+
+    def _handle_clip(self):
+        self.collapse()
+        QTimer.singleShot(150, trigger_clipboard_history)
 
     def _action_restart(self):
-        if self.btn_restart.text() == "🔄":
-            self.btn_restart.setText("✓?")
-            self._show_toast("🔄 Click again to Restart")
-            QTimer.singleShot(2500, lambda: self.btn_restart.setText("🔄"))
+        if not self.btn_restart.toolTip().startswith("Confirm"):
+            self.btn_restart.setToolTip("Confirm Restart?")
+            self._show_toast("Click Restart again")
+            QTimer.singleShot(2500, lambda: self.btn_restart.setToolTip("Restart"))
         else:
-            subprocess.Popen(["shutdown", "/r", "/t", "0"], creationflags=NO_WINDOW)
+            restart_workstation()
 
     def _action_shutdown(self):
-        if self.btn_shutdown.text() == "⏻":
-            self.btn_shutdown.setText("✓?")
-            self._show_toast("⏻ Click again to Shut Down")
-            QTimer.singleShot(2500, lambda: self.btn_shutdown.setText("⏻"))
+        if not self.btn_shutdown.toolTip().startswith("Confirm"):
+            self.btn_shutdown.setToolTip("Confirm Shutdown?")
+            self._show_toast("Click Power again")
+            QTimer.singleShot(2500, lambda: self.btn_shutdown.setToolTip("Power"))
         else:
-            subprocess.Popen(["shutdown", "/s", "/t", "0"], creationflags=NO_WINDOW)
+            shutdown_workstation()
 
-    # ── Clean Shutdown ───────────────────────────────────────────────
+    @staticmethod
+    def _clear_layout(lay):
+        while lay.count():
+            item = lay.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+            elif item.layout():
+                OriginIslandWindow._clear_layout(item.layout())
+
     def shutdown_app(self):
         try:
-            if self._hotkey_registered:
-                ctypes.windll.user32.UnregisterHotKey(None, HOTKEY_ID)
-                self._hotkey_registered = False
-            app = QApplication.instance()
-            if app and hasattr(self, "_hk_filter"):
-                app.removeNativeEventFilter(self._hk_filter)
+            if self._scratch_timer.isActive():
+                self._scratch_timer.stop()
+                self._save_scratchpad()
+            save_config(self.cfg)
 
-            for t in (self.sec_timer, self.collapse_timer, self._bri_timer, self._reveal_timer, self._toast_timer):
+            if self.coffee_enabled:
+                set_coffee_awake(False)
+            self.appbar_mgr.unregister()
+            self.awareness.stop()
+            self.wallpaper.shutdown()
+            if self.floating_taskbar is not None:
+                self.floating_taskbar.shutdown()
+            if self.phone_bridge is not None:
+                self.phone_bridge.stop()
+            for w in (self.day_clock, self.detached_weather, self.detached_stats, self.game_bar, self._settings_win):
+                if w is not None:
+                    w.close()
+
+            self._unregister_hotkeys()
+            if hasattr(self, "_native_filter"):
+                self._app.removeNativeEventFilter(self._native_filter)
+
+            for t in (self.sec_timer, self.collapse_timer, self._bri_timer, self._reveal_timer, self._hud_timer, self._toast_timer):
                 t.stop()
             self.compact_wave.set_playing(False)
-            self.col1_wave.set_playing(False)
+            if 1 in self._tab_built:
+                self.media_wave.set_playing(False)
+            self.compact_eyes.set_active(False)
 
             if hasattr(self, "media_worker"):
                 self.media_worker.stop()
@@ -1403,24 +2714,32 @@ class OriginIslandWindow(QWidget):
             if hasattr(self, "telemetry_worker"):
                 self.telemetry_worker.stop()
                 self.telemetry_worker.wait(1200)
-            if hasattr(self, "wifi_worker") and self.wifi_worker.isRunning():
+            if hasattr(self, "weather"):
+                self.weather.stop()
+            if self.wifi_worker is not None and self.wifi_worker.isRunning():
                 self.wifi_worker.wait(800)
             if hasattr(self, "tray") and self.tray:
                 self.tray.hide()
         except Exception:
             pass
-        app = QApplication.instance()
-        if app:
-            app.quit()
+        self._app.quit()
 
 
 def main():
+    def _log_ex(exc_type, exc_val, exc_tb):
+        try:
+            ensure_appdata_dirs()
+            with open(os.path.join(DATA_DIR, "error.log"), "a", encoding="utf-8") as f:
+                traceback.print_exception(exc_type, exc_val, exc_tb, file=f)
+        except Exception:
+            pass
+    sys.excepthook = _log_ex
+
     app = QApplication(sys.argv)
     app.setApplicationName("OriginIslandCockpit")
     app.setQuitOnLastWindowClosed(False)
 
     server_name = f"OriginIsland_IPC_{get_desktop_tag()}"
-
     socket = QLocalSocket()
     socket.connectToServer(server_name)
     if socket.waitForConnected(400):
@@ -1433,11 +2752,14 @@ def main():
     ipc_server = QLocalServer()
     ipc_server.listen(server_name)
 
-    island = OriginIslandWindow()
+    island = OriginIslandWindow(app)
     island.show()
+    island._refresh_glass_backdrop()
+    if island.cfg.get("appbar_reserve", False):
+        island.appbar_mgr.set_reserved(True, logical_height=island.compact_h)
 
     QTimer.singleShot(350, island.expand)
-    QTimer.singleShot(2600, lambda: island.collapse() if not island.is_pinned else None)
+    QTimer.singleShot(2500, lambda: island.collapse() if not island.is_pinned else None)
 
     def handle_ipc():
         client = ipc_server.nextPendingConnection()
@@ -1445,34 +2767,35 @@ def main():
             client.waitForReadyRead(400)
             msg = client.readAll().data().decode("utf-8", errors="ignore").strip()
             if "TOGGLE" in msg:
-                if island.is_expanded:
-                    island.collapse()
-                else:
-                    island.expand()
+                island.collapse() if island.is_expanded else island.expand()
             elif "EXPAND" in msg:
                 island.expand()
+            elif "SETTINGS" in msg:
+                island._open_settings_window()
             client.disconnectFromServer()
 
     ipc_server.newConnection.connect(handle_ipc)
 
     tray = QSystemTrayIcon(app)
     island.tray = tray
-    tray_pix = QPixmap(24, 24)
-    tray_pix.fill(Qt.GlobalColor.transparent)
-    tp = QPainter(tray_pix)
-    tp.setRenderHint(QPainter.RenderHint.Antialiasing)
-    tp.setBrush(QBrush(QColor("#8b5cf6")))
-    tp.setPen(Qt.PenStyle.NoPen)
-    tp.drawRoundedRect(QRectF(2, 6, 20, 12), 6, 6)
-    tp.end()
-    tray.setIcon(QIcon(tray_pix))
-    tray.setToolTip("Origin Island — Quick Settings (Ctrl+Alt+Q)")
+    tray.setIcon(svg_icon("sparkle", "#A78BFA", 20))
+    tray.setToolTip("Origin Island v3 — Ctrl+Alt+Q / Alt+Space")
+
+    def on_tray_activated(reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:
+            island.collapse() if island.is_expanded else island.expand()
+
+    tray.activated.connect(on_tray_activated)
 
     tray_menu = QMenu()
     tray_menu.setObjectName("GlassMenu")
     act_toggle = QAction("Toggle Island (Ctrl+Alt+Q)", tray_menu)
     act_toggle.triggered.connect(lambda: island.collapse() if island.is_expanded else island.expand())
     tray_menu.addAction(act_toggle)
+
+    act_settings = QAction("Open Settings...", tray_menu)
+    act_settings.triggered.connect(island._open_settings_window)
+    tray_menu.addAction(act_settings)
 
     act_pin = QAction("Pin / Unpin Island", tray_menu)
     act_pin.triggered.connect(island._toggle_pin)
